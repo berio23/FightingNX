@@ -83,6 +83,7 @@ as slow motion. Measured in a scripted Fight Now on a stock Switch:
 |---|---|
 | Setup says **winget is missing** | Install *App Installer* from the Microsoft Store, then run `Install FightingNX.cmd` again. |
 | The build stops | The window shows why; the full log is `out/installer/installer.log`. Run it again to continue. |
+| **"lld: unable to find library -lkernel32"** while building the shader tools | Fixed in the current installer (it no longer uses MSYS2's clang64). Download FightingNX again and run `Install FightingNX.cmd`. |
 | **"This build supports media 2DC50868"** | Your dump is a different version of the game. Only this one is supported for now. |
 | The game closes or freezes on the Switch | Check you started it through a game (hold R), not the album. Logs: `sdmc:/switch/fnc-nx/logs/`. |
 | Something else | Open an [issue](../../issues) with the log. Don't attach game files. |

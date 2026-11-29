@@ -51,14 +51,25 @@ function Find-VsBuildTools {
     return $null
 }
 
+# Only a clang for Windows' MSVC target builds the port. MSYS2's clang64 (often on PATH next to devkitPro) targets
+# MinGW and does not link with the Visual Studio libraries, so it is skipped.
+function Test-MsvcClang($dir) {
+    $exe = Join-Path $dir 'bin\clang++.exe'
+    if (-not (Test-Path $exe)) { return $false }
+    $target = & $exe -dumpmachine 2>$null
+    return ($LASTEXITCODE -eq 0 -and "$target" -match 'msvc')
+}
+
 function Find-Clang {
-    if ($env:SA2_LLVM -and (Test-Path (Join-Path $env:SA2_LLVM 'bin\clang++.exe'))) { return $env:SA2_LLVM }
+    if ($env:SA2_LLVM -and (Test-MsvcClang $env:SA2_LLVM)) { return $env:SA2_LLVM }
     $local = Join-Path $root 'tools\win\env.local.ps1'
     foreach ($dir in @("$env:ProgramFiles\LLVM")) {
-        if (Test-Path (Join-Path $dir 'bin\clang++.exe')) { return $dir }
+        if (Test-MsvcClang $dir) { return $dir }
     }
-    $clang = Get-Command clang++.exe -ErrorAction SilentlyContinue
-    if ($clang) { return (Split-Path (Split-Path $clang.Source)) }
+    foreach ($clang in @(Get-Command clang++.exe -All -ErrorAction SilentlyContinue)) {
+        $dir = Split-Path (Split-Path $clang.Source)
+        if (Test-MsvcClang $dir) { return $dir }
+    }
     if (Test-Path $local) { return 'env.local.ps1' }
     return $null
 }
@@ -83,7 +94,11 @@ if ($vs) { Say "OK: $vs" } else {
 
 Step "LLVM clang $llvmVersion"
 $llvm = Find-Clang
-if ($llvm) { Say "OK: $llvm" } else { Install-Winget 'LLVM.LLVM' @('--version', $llvmVersion); $llvm = Find-Clang }
+if ($llvm) { Say "OK: $llvm" } else {
+    Install-Winget 'LLVM.LLVM' @('--version', $llvmVersion)
+    $llvm = Find-Clang
+    if (-not $llvm -and -not $CheckOnly) { throw "LLVM was installed but its clang was not found. Run this again." }
+}
 
 Step "devkitPro (the Switch toolchain)"
 if (-not (Test-Path (Join-Path $devkit 'msys2\usr\bin\bash.exe'))) {
@@ -126,4 +141,5 @@ Write-Host "All tools are ready. Opening the installer..." -ForegroundColor Gree
 $pythonw = Join-Path (Split-Path $python) 'pythonw.exe'
 if (-not (Test-Path $pythonw)) { $pythonw = $python }
 $env:DEVKITPRO = $devkit
+if ($llvm -and $llvm -ne 'env.local.ps1') { $env:SA2_LLVM = $llvm }  # the installer builds with this clang
 Start-Process $pythonw -ArgumentList "`"$(Join-Path $root 'tools\win\installer.py')`"" -WorkingDirectory $root

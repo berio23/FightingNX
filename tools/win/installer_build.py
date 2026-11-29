@@ -83,6 +83,28 @@ def stage(message):
     print(f"::stage::{message}", flush=True)
 
 
+def _is_msvc_clang(llvm):
+    """Whether llvm/bin holds a clang for Windows' MSVC target. MSYS2's clang64 targets MinGW and does not link
+    with the Visual Studio libraries (lld: unable to find library -lkernel32 ...)."""
+    clang = llvm / "bin/clang++.exe"
+    if not clang.is_file():
+        return False
+    try:
+        target = subprocess.run([str(clang), "-dumpmachine"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "msvc" in target
+
+
+def _find_msvc_clang(path):
+    candidates = [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LLVM"]
+    candidates += [Path(folder).parent for folder in path.split(os.pathsep) if folder]
+    for llvm in candidates:
+        if _is_msvc_clang(llvm):
+            return llvm
+    return None
+
+
 def build_environment(devkit):
     required = ("devkitA64/bin/aarch64-none-elf-g++.exe", "libnx/switch.specs",
                 "libnx/include/deko3d.h", "libnx/lib/libdeko3d.a",
@@ -96,9 +118,11 @@ def build_environment(devkit):
     env = os.environ.copy()
     env.update(DEVKITPRO=devkit.as_posix(), FNC_INSTALL_ROOT=str(ROOT), PYTHONUNBUFFERED="1")
     env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent), env["PATH"]))
-    clang = shutil.which("clang.exe", path=env["PATH"])
-    if clang:
-        env.setdefault("SA2_LLVM", str(Path(clang).parent.parent))
+    if not (env.get("SA2_LLVM") and _is_msvc_clang(Path(env["SA2_LLVM"]))):
+        env.pop("SA2_LLVM", None)
+        llvm = _find_msvc_clang(env["PATH"])
+        if llvm:
+            env["SA2_LLVM"] = str(llvm)
     if not env.get("SA2_LLVM") and not (ROOT / "tools/win/env.local.ps1").exists():
         vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
         vswhere /= "Microsoft Visual Studio/Installer/vswhere.exe"
@@ -131,6 +155,8 @@ def build_environment(devkit):
     for executable in ("git", "cmake", "ninja", "clang", "clang++"):
         if not shutil.which(executable, path=env["PATH"]):
             raise ValueError(f"{executable} is missing from the Windows build environment. See the README.")
+    if not _is_msvc_clang(Path(shutil.which("clang++", path=env["PATH"])).parent.parent):
+        raise ValueError("The clang on PATH is not LLVM's clang for Windows. Run Install FightingNX.cmd again.")
     return env
 
 
@@ -236,6 +262,8 @@ def extract_shaders(game, env):
 
 
 def _clear_stale_cmake_cache(build_dir, cxx_compiler):
+    """Start a tools build folder over when it was configured with another compiler: CMake keeps the compiler it
+    first found there (and its failed checks), even when a different one is passed."""
     cache = build_dir / "CMakeCache.txt"
     if not cache.is_file():
         return
@@ -243,11 +271,10 @@ def _clear_stale_cmake_cache(build_dir, cxx_compiler):
         lines = cache.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return
-    expected = f"CMAKE_CXX_COMPILER:STRING={cxx_compiler}"
-    for line in lines:
-        if line.startswith("CMAKE_CXX_COMPILER:") and line != expected:
-            cache.unlink(missing_ok=True)
-            break
+    configured = [line.split("=", 1)[1] for line in lines if line.startswith("CMAKE_CXX_COMPILER:") and "=" in line]
+    if configured and Path(configured[0]).as_posix().lower() == Path(cxx_compiler).as_posix().lower():
+        return
+    shutil.rmtree(build_dir)
 
 
 def _write_uam_win32_includes(include_dir):
@@ -398,33 +425,18 @@ def host_shader_tools(devkit, env):
     if (spirv_cross / "spirv-cross.exe").is_file() and (uam / "uam.exe").is_file():
         return
     stage("Building the shader tools")
-    msys2_clang = devkit / "msys2/clang64/bin"
-    # clang64's clang can be installed without the rest of the toolchain (mingw-w64-clang-x86_64-toolchain):
-    # then it compiles but cannot link (lld: unable to find library -lkernel32, -lc++, -lmingw32 ...), so the
-    # import libraries, CRT and libc++ must be there too; without them the LLVM clang below builds the tools.
-    msys2_clang_files = ("bin/clang.exe", "bin/clang++.exe", "lib/libkernel32.a", "lib/libmingw32.a",
-                         "lib/libmsvcrt.a", "lib/libc++.a", "lib/libunwind.a")
-    use_msys2_clang = all((msys2_clang.parent / file).is_file() for file in msys2_clang_files)
-    if not use_msys2_clang and (msys2_clang / "clang++.exe").is_file():
-        print("MSYS2's clang64 toolchain is incomplete (install mingw-w64-clang-x86_64-toolchain); "
-              "building the shader tools with LLVM clang instead.", flush=True)
-    if use_msys2_clang:
-        compile_env = dict(env, PATH=os.pathsep.join((str(msys2_clang), env["PATH"])))
-        c_compiler = (msys2_clang / "clang.exe").as_posix()
-        cxx_compiler = (msys2_clang / "clang++.exe").as_posix()
-        common = (f"-DCMAKE_C_COMPILER={c_compiler}", f"-DCMAKE_CXX_COMPILER={cxx_compiler}",
-                  "-DCMAKE_EXE_LINKER_FLAGS=-static", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
-        uam_options = common
-    else:
-        compile_env = env
-        c_compiler = Path(shutil.which("clang", path=env["PATH"])).as_posix()
-        cxx_compiler = Path(shutil.which("clang++", path=env["PATH"])).as_posix()
-        common = (f"-DCMAKE_C_COMPILER={c_compiler}", f"-DCMAKE_CXX_COMPILER={cxx_compiler}",
-                  "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
-        win32_inc = OUT / "uam-win32-include"
-        _write_uam_win32_includes(win32_inc)
-        uam_flags = f'-DYY_NO_UNISTD_H -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Dstrtok_r=strtok_s -isystem "{win32_inc.as_posix()}"'
-        uam_options = (*common, f"-DCMAKE_C_FLAGS={uam_flags}", f"-DCMAKE_CXX_FLAGS={uam_flags}")
+    # The LLVM clang for Windows that setup installs (build_environment puts it first on PATH). Not MSYS2's
+    # clang64: devkitPro's MSYS2 often has its clang without the MinGW libraries it links with.
+    llvm_bin = Path(shutil.which("clang++", path=env["PATH"])).parent
+    compile_env = env
+    c_compiler = (llvm_bin / "clang.exe").as_posix()
+    cxx_compiler = (llvm_bin / "clang++.exe").as_posix()
+    common = (f"-DCMAKE_C_COMPILER={c_compiler}", f"-DCMAKE_CXX_COMPILER={cxx_compiler}",
+              "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
+    win32_inc = OUT / "uam-win32-include"
+    _write_uam_win32_includes(win32_inc)
+    uam_flags = f'-DYY_NO_UNISTD_H -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Dstrtok_r=strtok_s -isystem "{win32_inc.as_posix()}"'
+    uam_options = (*common, f"-DCMAKE_C_FLAGS={uam_flags}", f"-DCMAKE_CXX_FLAGS={uam_flags}")
 
     if not (spirv_cross / "spirv-cross.exe").is_file():
         source = OUT / "SPIRV-Cross"
