@@ -25,6 +25,10 @@ $nvk = if ($env:NVK_SDK) { $env:NVK_SDK } else {
     'C:/devkitPro/mesa-switch-main-nfsmw-source/mesa-switch-main/mesa-unified-install/opt/devkitpro/portlibs/switch' }
 # devkitPro's installer exports DEVKITPRO as an MSYS path (/opt/devkitpro) that Windows CMake cannot open.
 $devkitpro = if ($env:DEVKITPRO -and (Test-Path $env:DEVKITPRO)) { $env:DEVKITPRO } else { 'C:/devkitPro' }
+# Forward slashes: libnx's switch.specs reads DEVKITPRO through GCC, which takes a backslash as an escape
+# (C:\devkitPro became C:devkitPro/libnx/switch.ld and the link failed, 2026-11-29).
+$devkitpro = $devkitpro -replace '\\', '/'
+$env:DEVKITPRO = $devkitpro
 $build = if ($BuildDir) { $BuildDir } else { Join-Path $root 'out\nx' }
 $glslang = Join-Path $root 'out\glslang\StandAlone\glslangValidator.exe'  # host tool: SPIR-V is portable
 if ($Reconfigure -or -not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {

@@ -94,7 +94,7 @@ def build_environment(devkit):
         raise ValueError("Install the devkitPro packages in the README. Missing " + ", ".join(missing))
 
     env = os.environ.copy()
-    env.update(DEVKITPRO=str(devkit), FNC_INSTALL_ROOT=str(ROOT), PYTHONUNBUFFERED="1")
+    env.update(DEVKITPRO=devkit.as_posix(), FNC_INSTALL_ROOT=str(ROOT), PYTHONUNBUFFERED="1")
     env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent), env["PATH"]))
     clang = shutil.which("clang.exe", path=env["PATH"])
     if clang:
@@ -126,7 +126,7 @@ def build_environment(devkit):
     if not lines:
         raise ValueError("The Windows build environment did not initialize.")
     env = {key.upper(): value for key, value in json.loads(lines[-1]).items()}
-    env["DEVKITPRO"] = str(devkit)
+    env["DEVKITPRO"] = devkit.as_posix()  # forward slashes: GCC's specs read a backslash as an escape
     env["FNC_ZSTD"] = str(devkit / "msys2/usr/bin/zstd.exe")
     for executable in ("git", "cmake", "ninja", "clang", "clang++"):
         if not shutil.which(executable, path=env["PATH"]):
@@ -210,6 +210,12 @@ def prepare(game, env):
               ROOT / "app/codegen_flavor.toml", ROOT / "tools/post_codegen.py")
     if (not generated.is_file() or not stamp.is_file()
             or any(path.stat().st_mtime > stamp.stat().st_mtime for path in inputs)):
+        # The post-codegen steps rewrite the generated files in place and are not safe to run twice on them: a run
+        # stopped half way (the window closed, the PC out of memory) left a tree the next run failed on
+        # ("pch_no_volatile.py failed", 2026-11-29). The stamp goes first, then the tree, so a stopped run always
+        # starts the recompilation over.
+        stamp.unlink(missing_ok=True)
+        shutil.rmtree(ROOT / "app/generated", ignore_errors=True)
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             ROOT / "tools/codegen.ps1", "-Rexglue", generator, "-Flavor", "optimised", env=env)
         stamp.touch()

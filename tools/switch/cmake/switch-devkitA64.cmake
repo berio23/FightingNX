@@ -68,14 +68,17 @@ set(CMAKE_ASM_FLAGS_INIT "${_SWITCH_ARCH_FLAGS}")
 # libnx's stock switch.specs resolves switch.ld through GCC's getenv spec
 # function, which fails at the final link when DEVKITPRO is not exported in the
 # shell (common on Windows). Write a build-local copy with the absolute path.
-set(_SWITCH_SPECS_SOURCE "${DEVKITPRO}/libnx/switch.specs")
+# fnc-nx (2026-11-29): forward slashes. GCC reads the specs file with a backslash as an escape, so a DEVKITPRO of
+# C:\devkitPro (the installer's first configure) became "C:devkitPro/libnx/switch.ld" and the final link failed.
+file(TO_CMAKE_PATH "${DEVKITPRO}" _SWITCH_DEVKITPRO)
+set(_SWITCH_SPECS_SOURCE "${_SWITCH_DEVKITPRO}/libnx/switch.specs")
 if(NOT EXISTS "${_SWITCH_SPECS_SOURCE}")
     message(FATAL_ERROR "libnx linker specs not found: ${_SWITCH_SPECS_SOURCE}")
 endif()
 file(READ "${_SWITCH_SPECS_SOURCE}" _SWITCH_SPECS_CONTENT)
 string(REPLACE
     "%:getenv(DEVKITPRO /libnx/switch.ld)"
-    "${DEVKITPRO}/libnx/switch.ld"
+    "${_SWITCH_DEVKITPRO}/libnx/switch.ld"
     _SWITCH_SPECS_CONTENT
     "${_SWITCH_SPECS_CONTENT}")
 set(_SWITCH_SPECS_CONFIGURED "${CMAKE_BINARY_DIR}/switch.specs")
