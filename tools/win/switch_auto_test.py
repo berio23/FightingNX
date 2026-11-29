@@ -369,6 +369,40 @@ class SysBotbaseClient:
                 return True
         return False
 
+    def launch_forwarder(self, run_dir: Path, tile: int) -> None:
+        """Launches a HOME menu forwarder (e.g. Sphaira's, with 4 CPU cores) without the R-held hbmenu takeover.
+
+        tile: the forwarder's position on the HOME row, 1-based, counted after any open title is closed (a launched
+        title moves to the front, so after the first run it is tile 1)."""
+        tid = self.get_title_id()
+        if tid not in ("", "0000000000000000"):
+            print(f"[bot] Closing existing foreground title {tid} before the forwarder launch...")
+            self.force_close_app()
+        if tile > 0:  # 0: launch the tile already selected on HOME
+            self.click("B")
+            time.sleep(0.35)
+            if tid not in ("", "0000000000000000"):
+                # Only after closing a title: HOME pressed on the HOME screen sends the cursor to the row's end.
+                self.click("HOME")
+                time.sleep(1.0)
+            # The row wraps around and D-pad clicks get dropped, so this is best effort: check peek_home.jpg, or
+            # select the forwarder by hand and pass --forwarder-tile 0.
+            for _ in range(tile + 12):
+                self.click("DLEFT")
+                time.sleep(0.6)
+            for _ in range(tile - 1):
+                self.click("DRIGHT")
+                time.sleep(0.35)
+        ok, msg = self.pixel_peek(run_dir / "peek_home.jpg")
+        print(f"[bot] peek_home (forwarder tile {tile}): {msg}")
+        self.click("A")
+        time.sleep(2.0)
+        if self.get_title_id() in ("", "0000000000000000"):
+            print("[bot] User picker up (getTitleID empty); clicking A...")
+            self.click("A")
+            time.sleep(2.0)
+        print(f"[bot] Foreground title ID after the forwarder launch: {self.get_title_id()!r}")
+
     def open_full_ram_hbmenu(self, run_dir: Path) -> None:
         """Closes any open app, grabs Home screenshot, holds R + A to enter full-RAM hbmenu."""
         tid = self.get_title_id()
@@ -609,7 +643,11 @@ def main() -> int:
     ap.add_argument("--pixelpeek-at", default="", help="Comma-separated seconds after launch to call pixelPeek")
     ap.add_argument("--profile", action=argparse.BooleanOptionalAction, default=None, help="Override switch_profile_*")
     ap.add_argument("--extra-toml", action="append", default=[], help="Extra key=value TOML overrides (repeatable)")
-    ap.add_argument("--launch", choices=("menu", "nxlink", "auto"), default="auto", help="NRO launch strategy")
+    ap.add_argument("--launch", choices=("menu", "nxlink", "auto", "forwarder"), default="auto",
+                    help="NRO launch strategy (forwarder: a HOME menu forwarder, e.g. Sphaira's with 4 CPU cores)")
+    ap.add_argument("--forwarder-tile", type=int, default=0,
+                    help="--launch forwarder: 0 (default) launches the tile selected on HOME (select the forwarder "
+                         "first); N > 0 tries the N-th tile, best effort (the row wraps and D-pad clicks get dropped)")
     ap.add_argument("--smoke-only", action="store_true", help="Only verify FTP + sys-botbase + pixelPeek")
     args = ap.parse_args()
 
@@ -670,10 +708,16 @@ def main() -> int:
         ftp.close()
 
         # 4. Enter full-RAM hbmenu via sys-botbase (R + A), launch NRO, and detach controller
-        bot.open_full_ram_hbmenu(run_dir)
         launched_via_nxlink = False
+        if args.launch == "forwarder":
+            bot.launch_forwarder(run_dir, args.forwarder_tile)
+        else:
+            bot.open_full_ram_hbmenu(run_dir)
 
-        if args.launch == "nxlink":
+        if args.launch == "forwarder":
+            if not listener.connected.wait(timeout=20.0):
+                print("[warn] No log_network connection within 20 s after the forwarder launch")
+        elif args.launch == "nxlink":
             print("[bot] Opening hbmenu NetLoader with Y and pushing NRO via nxlink...")
             bot.click("Y")
             time.sleep(1.5)

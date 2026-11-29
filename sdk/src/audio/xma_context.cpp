@@ -288,8 +288,16 @@ XmaContext::XmaContext()
     : work_completion_event_(rex::thread::Event::CreateAutoResetEvent(false)) {}
 
 XmaContext::~XmaContext() {
-  if (av_context_) {
-    avcodec_free_context(&av_context_);
+  for (auto& ch_row : cached_av_contexts_) {
+    for (AVCodecContext*& ctx_slot : ch_row) {
+      if (ctx_slot) {
+        avcodec_free_context(&ctx_slot);
+      }
+    }
+  }
+  av_context_ = nullptr;
+  if (av_packet_) {
+    av_packet_free(&av_packet_);
   }
   if (av_frame_) {
     av_frame_free(&av_frame_);
@@ -313,23 +321,13 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
     return 1;
   }
 
-  av_context_ = avcodec_alloc_context3(av_codec_);
-  if (!av_context_) {
-    REXAPU_ERROR("XmaContext {}: Couldn't allocate context", id);
-    return 1;
-  }
-
-  // Initialize these to 0. They'll actually be set later.
-  av_context_->channels = 0;
-  av_context_->sample_rate = 0;
-
   av_frame_ = av_frame_alloc();
   if (!av_frame_) {
     REXAPU_ERROR("XmaContext {}: Couldn't allocate frame", id);
     return 1;
   }
 
-  // FYI: We're purposely not opening the codec here. That is done later.
+  // Opened lazily and cached per (channels, sample_rate) in PrepareDecoder().
   return 0;
 }
 
@@ -852,27 +850,41 @@ uint32_t XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DA
 }
 
 int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
-  sample_rate = GetSampleRate(sample_rate);
+  const int rate_idx = std::clamp(sample_rate, 0, 3);
+  const int resolved_rate = GetSampleRate(rate_idx);
+  const uint32_t ch_idx = is_two_channel ? 1u : 0u;
+  const int channels = is_two_channel ? 2 : 1;
 
-  uint32_t channels = is_two_channel ? 2 : 1;
-  if (av_context_->sample_rate != sample_rate ||
-      av_context_->channels != static_cast<int>(channels)) {
-    REXAPU_NOISY_DEBUG("XmaContext {}: Codec reinit: rate {} -> {}, channels {} -> {}", id(),
-                       av_context_->sample_rate, sample_rate, av_context_->channels, channels);
-    avcodec_free_context(&av_context_);
-    av_context_ = avcodec_alloc_context3(av_codec_);
+  AVCodecContext* target = cached_av_contexts_[ch_idx][rate_idx];
+  if (target != nullptr && target == av_context_) {
+    return 0;
+  }
 
-    av_context_->sample_rate = sample_rate;
-    av_context_->channels = channels;
-    av_context_->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
-
-    if (avcodec_open2(av_context_, av_codec_, NULL) < 0) {
-      REXAPU_ERROR("XmaContext: Failed to reopen FFmpeg context");
+  if (!target) {
+    REXAPU_NOISY_DEBUG("XmaContext {}: Opening cached codec rate {}, channels {}", id(),
+                       resolved_rate, channels);
+    target = avcodec_alloc_context3(av_codec_);
+    if (!target) {
+      REXAPU_ERROR("XmaContext {}: Couldn't allocate cached FFmpeg context", id());
       return -1;
     }
-    return 1;
+    target->sample_rate = resolved_rate;
+    target->channels = channels;
+    target->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
+
+    if (avcodec_open2(target, av_codec_, NULL) < 0) {
+      REXAPU_ERROR("XmaContext: Failed to open FFmpeg context");
+      avcodec_free_context(&target);
+      return -1;
+    }
+    cached_av_contexts_[ch_idx][rate_idx] = target;
+  } else {
+    REXAPU_NOISY_DEBUG("XmaContext {}: Switching to cached codec rate {}, channels {}", id(),
+                       resolved_rate, channels);
+    avcodec_flush_buffers(target);
   }
-  return 0;
+  av_context_ = target;
+  return 1;
 }
 
 void XmaContext::PreparePacket(uint32_t frame_size, uint32_t frame_padding) {

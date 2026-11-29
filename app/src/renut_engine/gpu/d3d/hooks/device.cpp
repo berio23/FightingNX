@@ -69,6 +69,7 @@ extern std::atomic<uint64_t> g_sa2_game_frames;
 REXCVAR_DECLARE(bool, sa2_renut_gamma_ramp);  // sa2-nx (2026-10-20): backend/present.cpp
 // sa2-nx (2026-10-20, sa2_renut_core_layout): the SDK's core layout (system/xthread.cpp).
 extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_mask, int others_preferred);
+extern "C" uint32_t RexSwitchProcessCoreMask();  // fnc-nx: system/xthread.cpp
 
 // Kernel exports the device code uses.
 REX_IMPORT(__imp__rex_GetCurrentThreadId, GuestGetCurrentThreadId, u32());
@@ -929,9 +930,11 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
       // does nothing (0.2% of a core); its work is FGGameSim, FGGameRender and four Job Threads, which with mask 0x6
       // added up to 200%, cores 1 and 2 full, while core 0 idled. Every guest thread on all three cores here,
       // preferring the idle core 0 (the render thread stays pinned to core 1 at its higher priority).
-      const uint32_t moved = RexSetGuestThreadCoreLayout(0, 0x7, 0);
-      RGPU_INFO("[renut] core layout (fnc-nx): every guest thread on cores 0-2, preferring core 0 ({} threads set)",
-                moved);
+      // fnc-nx (2026-11-28): the fourth core too when the process has it (a HOME menu forwarder made with 4 CPU cores).
+      const uint32_t mask = (RexSwitchProcessCoreMask() & 0x8) ? 0xF : 0x7;
+      const uint32_t moved = RexSetGuestThreadCoreLayout(0, mask, 0);
+      RGPU_INFO("[renut] core layout (fnc-nx): every guest thread on cores {}, preferring core 0 ({} threads set)",
+                mask == 0xF ? "0-3" : "0-2", moved);
 #else
       const uint32_t moved = RexSetGuestThreadCoreLayout(0, 0x6, 2);
       RGPU_INFO("[renut] sa2_renut_core_layout: the guest main thread on core 0, the other guest threads on cores "

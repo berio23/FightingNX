@@ -311,6 +311,8 @@ bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long 
   return R_SUCCEEDED(svcSetThreadCoreMask(h, preferred, m));
 }
 
+uint32_t RexSwitchProcessCoreMask(void);  // below
+
 bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask) {
   Thread* yo = threadGetSelf();
   Handle h = (yo != nullptr) ? yo->handle : CUR_THREAD_HANDLE;
@@ -323,7 +325,8 @@ bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask) {
     }
     h = CUR_THREAD_HANDLE;
   }
-  const u64 m = u64(mask) & 0x7;  // the process's three cores
+  // The process's cores: three from hbmenu, four from a forwarder made with 4 CPU cores (fnc-nx, 2026-11-28).
+  const u64 m = u64(mask) & RexSwitchProcessCoreMask();
   if (m == 0 || preferred < 0 || !(m & (u64(1) << preferred))) {
     return false;
   }
@@ -400,6 +403,16 @@ void RexSwitchDescribeThreadFailure(size_t stack_size, char* out, size_t out_len
            heap_ok ? "has" : "has NO", block >> 10, heap_total >> 20, size_t(mi.arena) >> 20,
            size_t(mi.uordblks) >> 20, size_t(mi.fordblks) >> 20, size_t(mi.ordblks),
            mirror != nullptr ? "has room" : "is FULL", (long long)threads_now, (long long)threads_cap);
+}
+
+/*
+ * fnc-nx (2026-11-28): the cores this process may run on (svcGetInfo InfoType_CoreMask). Launched from hbmenu it is
+ * 0x7; a HOME menu forwarder made with 4 CPU cores (Sphaira) gives 0xF. 0x7 when the query fails.
+ */
+uint32_t RexSwitchProcessCoreMask(void) {
+  u64 mask = 0;
+  if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || mask == 0) return 0x7;
+  return uint32_t(mask & 0xF);
 }
 
 }  // extern "C"

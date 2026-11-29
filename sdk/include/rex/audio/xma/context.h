@@ -297,6 +297,7 @@ class XmaContext {
   AVPacket* av_packet_ = nullptr;
   AVCodec* av_codec_ = nullptr;
   AVCodecContext* av_context_ = nullptr;
+  std::array<std::array<AVCodecContext*, 4>, 2> cached_av_contexts_{};
   AVFrame* av_frame_ = nullptr;
 
   // Packet data buffer (two packets worth for split frame handling)

@@ -10,7 +10,10 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
+#include <mutex>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -29,27 +32,62 @@ REXCVAR_DEFINE_INT32(global_lock_spin, 48, "Kernel",
 
 namespace rex::system::util {
 
-ObjectTable::ObjectTable() {}
+namespace {
+// Striped per-slot mutexes for lockless-to-global-region LookupObject() on the primary ObjectTable.
+// Lock order is strictly: global_critical_region_ -> stripe_locks[0..kLookupStripes-1].
+// Writers always hold global_critical_region_ and take the slot stripe(s) only around table_ mutations,
+// releasing stripe_locks before calling RemoveNameMapping() or object->Release().
+constexpr uint32_t kLookupStripes = 64;
+struct alignas(64) LookupStripe {
+  std::mutex mutex;
+};
+std::array<LookupStripe, kLookupStripes> g_lookup_stripes;
+std::atomic<const ObjectTable*> g_primary_object_table{nullptr};
+}  // namespace
+
+ObjectTable::ObjectTable() {
+  const ObjectTable* expected = nullptr;
+  g_primary_object_table.compare_exchange_strong(expected, this, std::memory_order_acq_rel);
+}
 
 ObjectTable::~ObjectTable() {
   Reset();
+  const ObjectTable* expected = this;
+  g_primary_object_table.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 }
 
 void ObjectTable::Reset() {
   auto global_lock = global_critical_region_.Acquire();
 
-  // Release all objects.
+  std::vector<XObject*> to_release;
+  to_release.reserve(table_capacity_);
+  if (g_primary_object_table.load(std::memory_order_acquire) == this) {
+    for (auto& stripe : g_lookup_stripes) {
+      stripe.mutex.lock();
+    }
+  }
   for (uint32_t n = 0; n < table_capacity_; n++) {
     ObjectTableEntry& entry = table_[n];
     if (entry.object) {
-      entry.object->Release();
+      to_release.push_back(entry.object);
+      entry.object = nullptr;
+      entry.handle_ref_count = 0;
     }
   }
-
   table_capacity_ = 0;
   last_free_entry_ = 0;
   free(table_);
   table_ = nullptr;
+  if (g_primary_object_table.load(std::memory_order_acquire) == this) {
+    for (size_t i = kLookupStripes; i > 0; --i) {
+      g_lookup_stripes[i - 1].mutex.unlock();
+    }
+  }
+
+  // Release outside stripe locks in case Release() drops the last ref and destroys the object.
+  for (XObject* obj : to_release) {
+    obj->Release();
+  }
 }
 
 X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
@@ -85,21 +123,30 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t* out_slot) {
 bool ObjectTable::Resize(uint32_t new_capacity) {
   uint32_t new_size = new_capacity * sizeof(ObjectTableEntry);
   uint32_t old_size = table_capacity_ * sizeof(ObjectTableEntry);
+  // realloc may move/free the old table: no striped LookupObject() may be reading it meanwhile.
+  const bool lock_stripes = g_primary_object_table.load(std::memory_order_acquire) == this;
+  if (lock_stripes) {
+    for (auto& stripe : g_lookup_stripes) {
+      stripe.mutex.lock();
+    }
+  }
   auto new_table = reinterpret_cast<ObjectTableEntry*>(realloc(table_, new_size));
-  if (!new_table) {
-    return false;
+  if (new_table) {
+    // Zero out new entries.
+    if (new_size > old_size) {
+      std::memset(reinterpret_cast<uint8_t*>(new_table) + old_size, 0, new_size - old_size);
+    }
+    last_free_entry_ = table_capacity_;
+    table_capacity_ = new_capacity;
+    table_ = new_table;
+  }
+  if (lock_stripes) {
+    for (size_t i = kLookupStripes; i > 0; --i) {
+      g_lookup_stripes[i - 1].mutex.unlock();
+    }
   }
 
-  // Zero out new entries.
-  if (new_size > old_size) {
-    std::memset(reinterpret_cast<uint8_t*>(new_table) + old_size, 0, new_size - old_size);
-  }
-
-  last_free_entry_ = table_capacity_;
-  table_capacity_ = new_capacity;
-  table_ = new_table;
-
-  return true;
+  return new_table != nullptr;
 }
 
 X_STATUS ObjectTable::AddHandle(XObject* object, X_HANDLE* out_handle) {
@@ -115,14 +162,23 @@ X_STATUS ObjectTable::AddHandle(XObject* object, X_HANDLE* out_handle) {
 
     // Stash.
     if (XSUCCEEDED(result)) {
-      ObjectTableEntry& entry = table_[slot];
-      entry.object = object;
-      entry.handle_ref_count = 1;
       handle = XObject::kHandleBase + (slot << 2);
       object->handles().push_back(handle);
 
-      // Retain so long as the object is in the table.
+      // Retain before exposing entry.object so concurrent LookupObject() never observes
+      // an object with refcount 0.
       object->Retain();
+
+      if (g_primary_object_table.load(std::memory_order_acquire) == this) {
+        std::lock_guard<std::mutex> stripe_lock(g_lookup_stripes[slot & (kLookupStripes - 1)].mutex);
+        ObjectTableEntry& entry = table_[slot];
+        entry.object = object;
+        entry.handle_ref_count = 1;
+      } else {
+        ObjectTableEntry& entry = table_[slot];
+        entry.object = object;
+        entry.handle_ref_count = 1;
+      }
 
       REXSYS_NOISY_DEBUG("Added handle:{:08X} for {}", handle, typeid(*object).name());
     }
@@ -190,18 +246,25 @@ X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
     return X_STATUS_INVALID_HANDLE;
   }
 
+  auto global_lock = global_critical_region_.Acquire();
   ObjectTableEntry* entry = LookupTable(handle);
   if (!entry) {
     return X_STATUS_INVALID_HANDLE;
   }
 
-  auto global_lock = global_critical_region_.Acquire();
   if (entry->object) {
     auto object = entry->object;
-    entry->object = nullptr;
-    assert_zero(entry->handle_ref_count);
-    entry->handle_ref_count = 0;
     const uint32_t slot = GetHandleSlot(handle);
+    if (g_primary_object_table.load(std::memory_order_acquire) == this) {
+      std::lock_guard<std::mutex> stripe_lock(g_lookup_stripes[slot & (kLookupStripes - 1)].mutex);
+      entry->object = nullptr;
+      assert_zero(entry->handle_ref_count);
+      entry->handle_ref_count = 0;
+    } else {
+      entry->object = nullptr;
+      assert_zero(entry->handle_ref_count);
+      entry->handle_ref_count = 0;
+    }
     if (slot > 0 && slot < last_free_entry_) {
       last_free_entry_ = slot;
     }
@@ -242,16 +305,30 @@ std::vector<object_ref<XObject>> ObjectTable::GetAllObjects() {
 
 void ObjectTable::PurgeAllObjects() {
   auto lock = global_critical_region_.Acquire();
+  std::vector<XObject*> to_release;
+  const bool lock_stripes = g_primary_object_table.load(std::memory_order_acquire) == this;
+  if (lock_stripes) {
+    for (auto& stripe : g_lookup_stripes) {
+      stripe.mutex.lock();
+    }
+  }
   for (uint32_t slot = 0; slot < table_capacity_; slot++) {
     auto& entry = table_[slot];
     if (entry.object && !entry.object->is_host_object()) {
       entry.handle_ref_count = 0;
-      entry.object->Release();
-
+      to_release.push_back(entry.object);
       entry.object = nullptr;
     }
   }
   last_free_entry_ = 1;
+  if (lock_stripes) {
+    for (size_t i = kLookupStripes; i > 0; --i) {
+      g_lookup_stripes[i - 1].mutex.unlock();
+    }
+  }
+  for (XObject* obj : to_release) {
+    obj->Release();
+  }
 }
 
 ObjectTable::ObjectTableEntry* ObjectTable::LookupTable(X_HANDLE handle) {
@@ -286,14 +363,25 @@ XObject* ObjectTable::LookupObject(X_HANDLE handle, bool already_locked) {
   }
 
   XObject* object = nullptr;
+  const uint32_t slot = GetHandleSlot(handle);
+  if (!already_locked && g_primary_object_table.load(std::memory_order_acquire) == this) {
+    std::lock_guard<std::mutex> stripe_lock(g_lookup_stripes[slot & (kLookupStripes - 1)].mutex);
+    REX_SYS_COUNT(rex::syscount::kObjLookup, 1);
+    if (slot < table_capacity_) {
+      ObjectTableEntry& entry = table_[slot];
+      if (entry.object) {
+        object = entry.object;
+        object->Retain();
+      }
+    }
+    return object;
+  }
+
   std::unique_lock<std::recursive_mutex> region;
   if (!already_locked) {
     region = AcquireGlobalSpin(global_critical_region_.mutex(), rex::syscount::kObjBlocked);
   }
   REX_SYS_COUNT(rex::syscount::kObjLookup, 1);
-
-  // Lower 2 bits are ignored.
-  uint32_t slot = GetHandleSlot(handle);
 
   // Verify slot.
   if (slot < table_capacity_) {
@@ -405,13 +493,20 @@ bool ObjectTable::Restore(stream::ByteStream* stream) {
 }
 
 X_STATUS ObjectTable::RestoreHandle(X_HANDLE handle, XObject* object) {
+  auto global_lock = global_critical_region_.Acquire();
   uint32_t slot = GetHandleSlot(handle);
   assert_true(table_capacity_ > slot);
 
   if (table_capacity_ > slot) {
-    auto& entry = table_[slot];
-    entry.object = object;
     object->Retain();
+    if (g_primary_object_table.load(std::memory_order_acquire) == this) {
+      std::lock_guard<std::mutex> stripe_lock(g_lookup_stripes[slot & (kLookupStripes - 1)].mutex);
+      auto& entry = table_[slot];
+      entry.object = object;
+    } else {
+      auto& entry = table_[slot];
+      entry.object = object;
+    }
   }
 
   return X_STATUS_SUCCESS;

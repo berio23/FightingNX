@@ -25,6 +25,9 @@
 #include <rex/logging.h>
 
 #include <switch.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // Passive counters: the audio thread neither writes reports nor pauses the game.
 extern "C" void RexSwitchPerfAdd(unsigned id, u64 value);
@@ -221,12 +224,8 @@ bool SwitchAudioDriver::MixFrameInto(float* stereo_out, const StereoFold& fold, 
     frame = frames_queued_.front();
     frames_queued_.pop();
   }
-  std::array<float, kChannelSamples * 2> folded;
-  conversion::sequential_6_BE_to_interleaved_2_LE(folded.data(), frame, kChannelSamples, fold,
-                                                  gain);
-  for (size_t i = 0; i < folded.size(); ++i) {
-    stereo_out[i] += folded[i];
-  }
+  conversion::sequential_6_BE_to_interleaved_2_LE_accumulate(stereo_out, frame, kChannelSamples,
+                                                             fold, gain);
   {
     std::lock_guard<std::mutex> guard(frames_mutex_);
     frames_unused_.push(frame);
@@ -510,6 +509,39 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
     for (uint32_t frame = 0; frame < kFramesPerBuffer; ++frame) {
       const size_t base = size_t(frame) * kBlockStereoSamples;
       bool block_nonzero = false;
+#if defined(__aarch64__)
+      static_assert(kBlockStereoSamples % 8 == 0);
+      const float32x4_t vzero = vdupq_n_f32(0.0f);
+      const float32x4_t vlo = vdupq_n_f32(-1.0f);
+      const float32x4_t vhi = vdupq_n_f32(1.0f);
+      const float32x4_t vscale = vdupq_n_f32(32767.0f);
+      float32x4_t vmax_mag = vzero;
+      uint32x4_t vsat_neg = vdupq_n_u32(0);
+      int16x8_t vnonzero = vdupq_n_s16(0);
+      for (size_t j = 0; j < kBlockStereoSamples; j += 8) {
+        const size_t i = base + j;
+        float32x4_t v0 = vld1q_f32(&output.mix[i]);
+        float32x4_t v1 = vld1q_f32(&output.mix[i + 4]);
+        v0 = vreinterpretq_f32_u32(
+            vandq_u32(vreinterpretq_u32_f32(v0), vceqq_f32(vsubq_f32(v0, v0), vzero)));
+        v1 = vreinterpretq_f32_u32(
+            vandq_u32(vreinterpretq_u32_f32(v1), vceqq_f32(vsubq_f32(v1, v1), vzero)));
+        const float32x4_t m0 = vabsq_f32(v0);
+        const float32x4_t m1 = vabsq_f32(v1);
+        vmax_mag = vmaxq_f32(vmax_mag, vmaxq_f32(m0, m1));
+        vsat_neg = vaddq_u32(vsat_neg, vcgtq_f32(m0, vhi));
+        vsat_neg = vaddq_u32(vsat_neg, vcgtq_f32(m1, vhi));
+        v0 = vmulq_f32(vminq_f32(vmaxq_f32(v0, vlo), vhi), vscale);
+        v1 = vmulq_f32(vminq_f32(vmaxq_f32(v1, vlo), vhi), vscale);
+        const int16x8_t s8 =
+            vcombine_s16(vmovn_s32(vcvtnq_s32_f32(v0)), vmovn_s32(vcvtnq_s32_f32(v1)));
+        vst1q_s16(&samples[i], s8);
+        vnonzero = vorrq_s16(vnonzero, s8);
+      }
+      pico = std::max(pico, vmaxvq_f32(vmax_mag));
+      saturated += uint32_t(-int32_t(vaddvq_u32(vsat_neg)));
+      block_nonzero = vmaxvq_u16(vreinterpretq_u16_s16(vabsq_s16(vnonzero))) != 0;
+#else
       for (size_t j = 0; j < kBlockStereoSamples; ++j) {
         const size_t i = base + j;
         const float value = std::isfinite(output.mix[i]) ? output.mix[i] : 0.0f;
@@ -520,6 +552,7 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
         samples[i] = s;
         block_nonzero |= s != 0;
       }
+#endif
       pcm_nonzero |= block_nonzero;
       if (block_nonzero) {
         if (output.diag_seen_active && output.diag_current_silent_run > 0) {

@@ -174,6 +174,16 @@ std::string CompareRegs(Cmp cmp, const PPCContext& a, const PPCContext& b) {
   return {};
 }
 
+// Save the calling thread's hardware FPSCR/MXCSR before a RunSelfTest() invokes __imp__sub_* on
+// stack-allocated PPCContext objects, and restore it on scope exit.
+struct ScopedSelfTestFpscr {
+  uint32_t saved_csr = rex::platform::FPSCRPlatform::getcsr();
+  ~ScopedSelfTestFpscr() noexcept { rex::platform::FPSCRPlatform::setcsr(saved_csr); }
+  ScopedSelfTestFpscr() = default;
+  ScopedSelfTestFpscr(const ScopedSelfTestFpscr&) = delete;
+  ScopedSelfTestFpscr& operator=(const ScopedSelfTestFpscr&) = delete;
+};
+
 }  // namespace
 
 void Check(Hook& h, PPCContext& ctx, uint8_t* base) {
@@ -359,9 +369,17 @@ inline void StoreBeF32(uint8_t* p, float f) noexcept {
 #endif
 }
 
-inline void RunSelfTest() {
+inline void RunSelfTest(uint8_t* base) {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(64) uint8_t buf_orig[2048]{}, buf_nat[2048]{};
   int failures = 0;
+  if (REX_LOAD_U32(0x821250E4u) != 0x219392EFu) {
+    ++failures;
+    REXLOG_ERROR("[hot] DIFFERENCE sub_82A8B590 dc const={:#x}", REX_LOAD_U32(0x821250E4u));
+  }
+  constexpr uint32_t kDcBits = 0x219392EFu;
+  float dc;
+  std::memcpy(&dc, &kDcBits, 4);
   auto test_case = [&](const char* label, u32 dst_va, u32 src_va, u32 count) {
     std::memset(buf_orig, 0, sizeof(buf_orig));
     constexpr u32 kState = 0x300u;
@@ -380,14 +398,31 @@ inline void RunSelfTest() {
       StoreBeF32(buf_orig + src_va + (i << 2), 0.5f * std::sin(0.37f * float(i)) - 0.2f * std::cos(0.91f * float(i)));
     }
     std::memcpy(buf_nat, buf_orig, sizeof(buf_orig));
-    PPCContext orig{};
-    orig.r1.u64 = 0x200u;
-    orig.r3.u64 = kState;
-    orig.r4.u64 = dst_va;
-    orig.r5.u64 = src_va;
-    orig.r6.u64 = kCoeff;
-    orig.r7.u64 = count;
-    ::__imp__sub_82A8B590(orig, buf_orig);
+    {
+      float lx1 = LoadBeF32(buf_orig + kState + 0u);
+      float lx2 = LoadBeF32(buf_orig + kState + 4u);
+      float ly1 = LoadBeF32(buf_orig + kState + 8u);
+      float ly2 = LoadBeF32(buf_orig + kState + 12u);
+      const float a1 = LoadBeF32(buf_orig + kCoeff + 0u);
+      const float a2 = LoadBeF32(buf_orig + kCoeff + 4u);
+      const float b0 = LoadBeF32(buf_orig + kCoeff + 8u);
+      const float b1 = LoadBeF32(buf_orig + kCoeff + 12u);
+      const float b2 = LoadBeF32(buf_orig + kCoeff + 16u);
+      for (u32 i = 0; i < count; ++i) {
+        const float x0 = LoadBeF32(buf_orig + src_va + (i << 2));
+        const float fir = std::fmaf(lx1, b1, std::fmaf(lx2, b2, x0 * b0)) + dc;
+        const float y0 = std::fmaf(-a2, ly2, std::fmaf(-a1, ly1, fir));
+        StoreBeF32(buf_orig + dst_va + (i << 2), y0);
+        lx2 = lx1;
+        lx1 = x0;
+        ly2 = ly1;
+        ly1 = y0;
+      }
+      StoreBeF32(buf_orig + kState + 0u, lx1);
+      StoreBeF32(buf_orig + kState + 4u, lx2);
+      StoreBeF32(buf_orig + kState + 8u, ly1);
+      StoreBeF32(buf_orig + kState + 12u, ly2);
+    }
 
     float x1 = LoadBeF32(buf_nat + kState + 0u);
     float x2 = LoadBeF32(buf_nat + kState + 4u);
@@ -433,8 +468,8 @@ inline void Native(PPCContext& __restrict ctx, uint8_t* base) noexcept {
   static std::atomic<bool> tested_done{false};
   if (!tested_done.load(std::memory_order_acquire)) [[unlikely]] {
     static std::once_flag tested;
-    std::call_once(tested, [] {
-      RunSelfTest();
+    std::call_once(tested, [&] {
+      RunSelfTest(base);
       tested_done.store(true, std::memory_order_release);
     });
   }
@@ -553,6 +588,7 @@ inline void Impl(PPCContext& __restrict ctx, uint8_t* base, uint32_t dst_va, uin
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(128) uint8_t buf_orig[4096]{};
   alignas(128) uint8_t buf_nat[4096]{};
   int failures = 0;
@@ -564,6 +600,8 @@ inline void RunSelfTest() {
     }
     std::memcpy(buf_nat, buf_orig, sizeof(buf_orig));
     PPCContext orig{}, nat{};
+    orig.fpscr.InitHost();
+    nat.fpscr.InitHost();
     orig.r1.u64 = nat.r1.u64 = 0x200u;
     orig.r3.u64 = nat.r3.u64 = dst_va;
     orig.r4.u64 = nat.r4.u64 = src_va;
@@ -728,6 +766,7 @@ inline u32 ScanImpl(const uint8_t* base, u32 r3, u32 r4, u32 r5, u32 r6) noexcep
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(64) uint8_t buf[4096]{};
   auto put_entry = [&](u32 table_off, u32 byte_off, u32 key, u32 tag_val) {
     u32* p = reinterpret_cast<u32*>(buf + table_off + byte_off);
@@ -740,6 +779,8 @@ inline void RunSelfTest() {
     constexpr u32 kTable = 0x400u;
     setup(kTable);
     PPCContext orig{}, nat{};
+    orig.fpscr.InitHost();
+    nat.fpscr.InitHost();
     orig.r1.u64 = nat.r1.u64 = 0x200u;
     orig.r3.u64 = nat.r3.u64 = kTable;
     orig.r4.u64 = nat.r4.u64 = r4;
@@ -1030,12 +1071,88 @@ inline void MarkQuadCards(uint8_t* base, uint32_t dst_va, uint32_t off_pos, uint
   if (lo < hi) Card(base, lo, hi - lo);
 }
 
+template <bool kHasColor>
+inline void PackQuadScalarRef(uint8_t* base, uint32_t dst_va, uint32_t in_pos_va, uint32_t in_nrm_va,
+                              uint32_t in_tan_va, uint32_t in_uv_va, uint32_t in_col_va, uint32_t off_pos,
+                              uint32_t off_nrm, uint32_t off_tan, uint32_t off_uv, uint32_t off_col,
+                              uint32_t stride) noexcept {
+  auto bit_u32 = [](float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+  };
+  auto clamp_bits = [&](float x, float scale, float fmin, float fmax, uint32_t mask) -> uint32_t {
+    const float v = std::fma(-x, scale, 3.0f);
+    const float c = (v < fmin) ? fmin : ((v > fmax) ? fmax : v);
+    return bit_u32(c) & mask;
+  };
+  float s10, s2, sc, vmax_f;
+  const uint32_t b10 = 0xB8FF8000u, b2 = 0xB5400000u, sb = 0xB87F0000u, mb = 0x404000FFu;
+  std::memcpy(&s10, &b10, 4);
+  std::memcpy(&s2, &b2, 4);
+  std::memcpy(&sc, &sb, 4);
+  std::memcpy(&vmax_f, &mb, 4);
+  for (uint32_t k = 0; k < 4u; ++k) {
+    const uint32_t ko = k << 4;
+    const uint32_t row = dst_va + k * stride;
+    std::memcpy(Raw(base, (row + off_pos) & ~0xFu), Raw(base, (in_pos_va + ko) & ~0xFu), 16u);
+    const uint8_t* nrm = Raw(base, (in_nrm_va + ko) & ~0xFu);
+    StoreBeU32(Raw(base, (row + off_nrm) & ~0x3u),
+               clamp_bits(LoadBeF32(nrm + 0u), s10, kPack2101010_Min10, kPack2101010_Max10, 0x3FFu) |
+                   (clamp_bits(LoadBeF32(nrm + 4u), s10, kPack2101010_Min10, kPack2101010_Max10, 0x3FFu) << 10) |
+                   (clamp_bits(LoadBeF32(nrm + 8u), s10, kPack2101010_Min10, kPack2101010_Max10, 0x3FFu) << 20) |
+                   (clamp_bits(LoadBeF32(nrm + 12u), s2, kPack2101010_Min2, kPack2101010_Max2, 0x3u) << 30));
+    const uint8_t* tan = Raw(base, (in_tan_va + ko) & ~0xFu);
+    StoreBeU32(Raw(base, (row + off_tan) & ~0x3u),
+               clamp_bits(LoadBeF32(tan + 0u), s10, kPack2101010_Min10, kPack2101010_Max10, 0x3FFu) |
+                   (clamp_bits(LoadBeF32(tan + 4u), s10, kPack2101010_Min10, kPack2101010_Max10, 0x3FFu) << 10) |
+                   (clamp_bits(LoadBeF32(tan + 8u), s10, kPack2101010_Min10, kPack2101010_Max10, 0x3FFu) << 20) |
+                   (clamp_bits(LoadBeF32(tan + 12u), s2, kPack2101010_Min2, kPack2101010_Max2, 0x3u) << 30));
+    const uint8_t* uv = Raw(base, (in_uv_va + ko) & ~0xFu);
+    uint16_t h[4]{};
+    for (int i = 0; i < 4; ++i) {
+      uint32_t u;
+      std::memcpy(&u, uv + i * 4, 4);
+      u = __builtin_bswap32(u);
+      PPCRegister t{};
+      t.u32 = u & 0x7FFFFFFFu;
+      const uint8_t exp = (t.f32 != t.f32) || (t.f32 > 65504.0f) ? 0xFFu : uint8_t(t.u32 >> 23);
+      const uint16_t mant = exp != 0xFFu ? uint16_t((u & 0x7FE000u) >> 13) : 0u;
+      uint16_t hv = exp != 0xFFu
+                        ? (exp > 0x70u ? uint16_t(((exp - 0x70u) << 10) + mant)
+                                       : (0x71u - exp > 31u ? 0u : uint16_t((0x400u + mant) >> (0x71u - exp))))
+                        : 0x7FFFu;
+      hv |= uint16_t((u & 0x80000000u) >> 16);
+      h[i] = hv;
+    }
+    StoreBeU32(Raw(base, (row + off_uv) & ~0x3u), (uint32_t(h[0]) << 16) | uint32_t(h[1]));
+    StoreBeU32(Raw(base, (row + off_uv + 4u) & ~0x3u), (uint32_t(h[2]) << 16) | uint32_t(h[3]));
+    if constexpr (kHasColor) {
+      const uint8_t* col = Raw(base, (in_col_va + ko) & ~0xFu);
+      uint32_t le = 0;
+      for (int i = 0; i < 4; ++i) {
+        const float v = std::fma(-LoadBeF32(col + i * 4), sc, 3.0f);
+        const float c = !(v >= 3.0f) ? 3.0f : (v > vmax_f ? vmax_f : v);
+        le |= (bit_u32(c) & 0xFFu) << (i * 8);
+      }
+      std::memcpy(Raw(base, (row + off_col) & ~0x3u), &le, 4);
+    }
+  }
+}
+
 }  // namespace vtx_pack
 
 // 5. sub_826D6D18: vertex quad packer/quantizer (5 inputs, Job 0/2/3).
 namespace n_826D6D18 {
 
-inline void RunSelfTest() {
+inline void RunSelfTest(uint8_t* base) {
+  ScopedSelfTestFpscr fpscr_guard;
+  int failures = 0;
+  if (REX_LOAD_U32(0x8209CCA0u) != 0xB8FF8000u || REX_LOAD_U32(0x8209CCACu) != 0xB5400000u ||
+      REX_LOAD_U32(0x8209CCB0u) != 0xB87F0000u) {
+    ++failures;
+    REXLOG_ERROR("[hot] DIFFERENCE sub_826D6D18 ro consts");
+  }
   alignas(64) uint8_t buf_orig[4096]{}, buf_nat[4096]{};
   auto setup = [&](uint8_t* b, u32 stride) {
     std::memset(b, 0xCC, 4096);
@@ -1071,21 +1188,10 @@ inline void RunSelfTest() {
     vtx_pack::StoreBeU32(b + 0x200 + 100u, 32u);
     vtx_pack::StoreBeU32(b + 0x200 + 108u, stride);
   };
-  int failures = 0;
   for (u32 stride : {48u, 36u}) {
     setup(buf_orig, stride);
     std::memcpy(buf_nat, buf_orig, 4096);
-    PPCContext orig{}, nat{};
-    orig.r1.u64 = nat.r1.u64 = 0x200u;
-    orig.r3.u64 = nat.r3.u64 = 0x800u;
-    orig.r4.u64 = nat.r4.u64 = 0x400u;
-    orig.r5.u64 = nat.r5.u64 = 0x480u;
-    orig.r6.u64 = nat.r6.u64 = 0x500u;
-    orig.r7.u64 = nat.r7.u64 = 0x580u;
-    orig.r8.u64 = nat.r8.u64 = 0x600u;
-    orig.r9.u64 = nat.r9.u64 = 0u;
-    orig.r10.u64 = nat.r10.u64 = 16u;
-    ::__imp__sub_826D6D18(orig, buf_orig);
+    vtx_pack::PackQuadScalarRef<true>(buf_orig, 0x800u, 0x400u, 0x480u, 0x500u, 0x580u, 0x600u, 0u, 16u, 20u, 24u, 32u, stride);
     vtx_pack::PackQuad5(buf_nat, 0x800u, 0x400u, 0x480u, 0x500u, 0x580u, 0x600u, 0u, 16u, 20u, 24u, 32u, stride);
     if (std::memcmp(buf_orig + 0x800u, buf_nat + 0x800u, 4u * stride + 16u) != 0) {
       ++failures;
@@ -1103,8 +1209,8 @@ inline void Native(PPCContext& __restrict ctx, uint8_t* base) noexcept {
   static std::atomic<bool> tested_done{false};
   if (!tested_done.load(std::memory_order_acquire)) [[unlikely]] {
     static std::once_flag tested;
-    std::call_once(tested, [] {
-      RunSelfTest();
+    std::call_once(tested, [&] {
+      RunSelfTest(base);
       tested_done.store(true, std::memory_order_release);
     });
   }
@@ -1137,7 +1243,13 @@ inline void Native(PPCContext& __restrict ctx, uint8_t* base) noexcept {
 // 5b. sub_826D6B18: vertex quad packer/quantizer (4 inputs, Job 0/2/3).
 namespace n_826D6B18 {
 
-inline void RunSelfTest() {
+inline void RunSelfTest(uint8_t* base) {
+  ScopedSelfTestFpscr fpscr_guard;
+  int failures = 0;
+  if (REX_LOAD_U32(0x8209CCA0u) != 0xB8FF8000u || REX_LOAD_U32(0x8209CCACu) != 0xB5400000u) {
+    ++failures;
+    REXLOG_ERROR("[hot] DIFFERENCE sub_826D6B18 ro consts");
+  }
   alignas(64) uint8_t buf_orig[4096]{}, buf_nat[4096]{};
   auto setup = [&](uint8_t* b, u32 stride) {
     std::memset(b, 0xCC, 4096);
@@ -1164,21 +1276,10 @@ inline void RunSelfTest() {
     vtx_pack::StoreBeU32(b + 0x200 + 84u, 24u);
     vtx_pack::StoreBeU32(b + 0x200 + 92u, stride);
   };
-  int failures = 0;
   for (u32 stride : {32u, 48u}) {
     setup(buf_orig, stride);
     std::memcpy(buf_nat, buf_orig, 4096);
-    PPCContext orig{}, nat{};
-    orig.r1.u64 = nat.r1.u64 = 0x200u;
-    orig.r3.u64 = nat.r3.u64 = 0x800u;
-    orig.r4.u64 = nat.r4.u64 = 0x400u;
-    orig.r5.u64 = nat.r5.u64 = 0x480u;
-    orig.r6.u64 = nat.r6.u64 = 0x500u;
-    orig.r7.u64 = nat.r7.u64 = 0x580u;
-    orig.r8.u64 = nat.r8.u64 = 0u;
-    orig.r9.u64 = nat.r9.u64 = 16u;
-    orig.r10.u64 = nat.r10.u64 = 20u;
-    ::__imp__sub_826D6B18(orig, buf_orig);
+    vtx_pack::PackQuadScalarRef<false>(buf_orig, 0x800u, 0x400u, 0x480u, 0x500u, 0x580u, 0u, 0u, 16u, 20u, 24u, 0u, stride);
     vtx_pack::PackQuad4(buf_nat, 0x800u, 0x400u, 0x480u, 0x500u, 0x580u, 0u, 16u, 20u, 24u, stride);
     if (std::memcmp(buf_orig + 0x800u, buf_nat + 0x800u, 4u * stride + 16u) != 0) {
       ++failures;
@@ -1196,8 +1297,8 @@ inline void Native(PPCContext& __restrict ctx, uint8_t* base) noexcept {
   static std::atomic<bool> tested_done{false};
   if (!tested_done.load(std::memory_order_acquire)) [[unlikely]] {
     static std::once_flag tested;
-    std::call_once(tested, [] {
-      RunSelfTest();
+    std::call_once(tested, [&] {
+      RunSelfTest(base);
       tested_done.store(true, std::memory_order_release);
     });
   }
@@ -1228,6 +1329,7 @@ inline void Native(PPCContext& __restrict ctx, uint8_t* base) noexcept {
 namespace n_82C61450 {
 
 inline void RunSelfTest(uint8_t* base) {
+  ScopedSelfTestFpscr fpscr_guard;
   int failures = 0;
   // loc_82C614DC reads guest .data byte-loop step at 0x82F79984; verify on real guest memory.
   const u32 byte_step = REX_LOAD_U32(0x82F79984u);
@@ -1248,6 +1350,8 @@ inline void RunSelfTest(uint8_t* base) {
     for (u32 i = 0; i < 1280u; ++i) buf_orig[0xA00u + i] = uint8_t((i * 37u + 11u) & 0xFFu);
     std::memcpy(buf_nat, buf_orig, sizeof(buf_orig));
     PPCContext orig{}, nat{};
+    orig.fpscr.InitHost();
+    nat.fpscr.InitHost();
     orig.r1.u64 = nat.r1.u64 = 0x200u;
     orig.r3.u64 = nat.r3.u64 = tc.dst;
     orig.r4.u64 = nat.r4.u64 = tc.src;
@@ -2567,45 +2671,49 @@ inline uint32_t LoadBeU32(const uint8_t* p) noexcept {
       __builtin_prefetch(a_be + ay_off + 384u, 0, 0);
       __builtin_prefetch(y_be + ay_off + 384u, 1, 0);
     }
-    const int16x8_t p0 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(ir0_be + ir_off)));
-    const int16x8_t p1 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(ir0_be + ir_off + 16u)));
-    const int16x8_t r0_re16 = vuzp1q_s16(p0, p1);
-    const int16x8_t r0_im16 = vuzp2q_s16(p0, p1);
+    const int16x8x2_t r0_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir0_be + ir_off));
+    const int16x8_t r0_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r0_16.val[0])));
+    const int16x8_t r0_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r0_16.val[1])));
 
-    const int16x8_t q0 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(ir1_be + ir_off)));
-    const int16x8_t q1 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(ir1_be + ir_off + 16u)));
-    const int16x8_t r1_re16 = vuzp1q_s16(q0, q1);
-    const int16x8_t r1_im16 = vuzp2q_s16(q0, q1);
+    const int16x8x2_t r1_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir1_be + ir_off));
+    const int16x8_t r1_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r1_16.val[0])));
+    const int16x8_t r1_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r1_16.val[1])));
 
     const float32x4_t h_re0 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r0_re16))), vs0),
                                         vcvtq_f32_s32(vmovl_s16(vget_low_s16(r1_re16))), vs1);
     const float32x4_t h_im0 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r0_im16))), vs0),
                                         vcvtq_f32_s32(vmovl_s16(vget_low_s16(r1_im16))), vs1);
-    const float32x4_t a0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(a_be + ay_off + 0u)));
-    const float32x4_t a1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(a_be + ay_off + 16u)));
-    const float32x4_t a_re0 = vuzp1q_f32(a0, a1);
-    const float32x4_t a_im0 = vuzp2q_f32(a0, a1);
-    const float32x4_t y0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(y_be + ay_off + 0u)));
-    const float32x4_t y1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(y_be + ay_off + 16u)));
+    const float32x4x2_t a0_raw = vld2q_f32(reinterpret_cast<const float*>(a_be + ay_off + 0u));
+    const float32x4_t a_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[0])));
+    const float32x4_t a_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[1])));
+    const float32x4x2_t y0_raw = vld2q_f32(reinterpret_cast<const float*>(y_be + ay_off + 0u));
+    const float32x4_t y_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[0])));
+    const float32x4_t y_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[1])));
     const float32x4_t prod_re0 = vfmsq_f32(vmulq_f32(h_re0, a_re0), h_im0, a_im0);
     const float32x4_t prod_im0 = vfmaq_f32(vmulq_f32(h_im0, a_re0), h_re0, a_im0);
-    vst1q_u8(y_be + ay_off + 0u, vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y0, vzip1q_f32(prod_re0, prod_im0)))));
-    vst1q_u8(y_be + ay_off + 16u, vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y1, vzip2q_f32(prod_re0, prod_im0)))));
+    const float32x4x2_t out0 = {{
+        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re0, prod_re0)))),
+        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im0, prod_im0)))),
+    }};
+    vst2q_f32(reinterpret_cast<float*>(y_be + ay_off + 0u), out0);
 
     const float32x4_t h_re1 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r0_re16)), vs0),
                                         vcvtq_f32_s32(vmovl_high_s16(r1_re16)), vs1);
     const float32x4_t h_im1 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r0_im16)), vs0),
                                         vcvtq_f32_s32(vmovl_high_s16(r1_im16)), vs1);
-    const float32x4_t a2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(a_be + ay_off + 32u)));
-    const float32x4_t a3 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(a_be + ay_off + 48u)));
-    const float32x4_t a_re1 = vuzp1q_f32(a2, a3);
-    const float32x4_t a_im1 = vuzp2q_f32(a2, a3);
-    const float32x4_t y2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(y_be + ay_off + 32u)));
-    const float32x4_t y3 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(y_be + ay_off + 48u)));
+    const float32x4x2_t a1_raw = vld2q_f32(reinterpret_cast<const float*>(a_be + ay_off + 32u));
+    const float32x4_t a_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[0])));
+    const float32x4_t a_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[1])));
+    const float32x4x2_t y1_raw = vld2q_f32(reinterpret_cast<const float*>(y_be + ay_off + 32u));
+    const float32x4_t y_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[0])));
+    const float32x4_t y_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[1])));
     const float32x4_t prod_re1 = vfmsq_f32(vmulq_f32(h_re1, a_re1), h_im1, a_im1);
     const float32x4_t prod_im1 = vfmaq_f32(vmulq_f32(h_im1, a_re1), h_re1, a_im1);
-    vst1q_u8(y_be + ay_off + 32u, vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y2, vzip1q_f32(prod_re1, prod_im1)))));
-    vst1q_u8(y_be + ay_off + 48u, vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y3, vzip2q_f32(prod_re1, prod_im1)))));
+    const float32x4x2_t out1 = {{
+        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re1, prod_re1)))),
+        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im1, prod_im1)))),
+    }};
+    vst2q_f32(reinterpret_cast<float*>(y_be + ay_off + 32u), out1);
   }
 #else
   const uint32_t pairs = uint32_t(blocks) << 4;
@@ -2635,36 +2743,41 @@ inline uint32_t LoadBeU32(const uint8_t* p) noexcept {
       __builtin_prefetch(a_be + ay_off + 384u, 0, 0);
       __builtin_prefetch(y_be + ay_off + 384u, 1, 0);
     }
-    const int16x8_t p0 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(ir_be + ir_off)));
-    const int16x8_t p1 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(ir_be + ir_off + 16u)));
-    const int16x8_t r_re16 = vuzp1q_s16(p0, p1);
-    const int16x8_t r_im16 = vuzp2q_s16(p0, p1);
+    const int16x8x2_t r_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir_be + ir_off));
+    const int16x8_t r_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r_16.val[0])));
+    const int16x8_t r_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r_16.val[1])));
 
     const float32x4_t h_re0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r_re16))), vs);
     const float32x4_t h_im0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r_im16))), vs);
-    const float32x4_t a0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(a_be + ay_off + 0u)));
-    const float32x4_t a1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(a_be + ay_off + 16u)));
-    const float32x4_t a_re0 = vuzp1q_f32(a0, a1);
-    const float32x4_t a_im0 = vuzp2q_f32(a0, a1);
-    const float32x4_t y0 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(y_be + ay_off + 0u)));
-    const float32x4_t y1 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(y_be + ay_off + 16u)));
+    const float32x4x2_t a0_raw = vld2q_f32(reinterpret_cast<const float*>(a_be + ay_off + 0u));
+    const float32x4_t a_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[0])));
+    const float32x4_t a_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[1])));
+    const float32x4x2_t y0_raw = vld2q_f32(reinterpret_cast<const float*>(y_be + ay_off + 0u));
+    const float32x4_t y_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[0])));
+    const float32x4_t y_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[1])));
     const float32x4_t prod_re0 = vfmsq_f32(vmulq_f32(h_re0, a_re0), h_im0, a_im0);
     const float32x4_t prod_im0 = vfmaq_f32(vmulq_f32(h_im0, a_re0), h_re0, a_im0);
-    vst1q_u8(y_be + ay_off + 0u, vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y0, vzip1q_f32(prod_re0, prod_im0)))));
-    vst1q_u8(y_be + ay_off + 16u, vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y1, vzip2q_f32(prod_re0, prod_im0)))));
+    const float32x4x2_t out0 = {{
+        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re0, prod_re0)))),
+        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im0, prod_im0)))),
+    }};
+    vst2q_f32(reinterpret_cast<float*>(y_be + ay_off + 0u), out0);
 
     const float32x4_t h_re1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r_re16)), vs);
     const float32x4_t h_im1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r_im16)), vs);
-    const float32x4_t a2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(a_be + ay_off + 32u)));
-    const float32x4_t a3 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(a_be + ay_off + 48u)));
-    const float32x4_t a_re1 = vuzp1q_f32(a2, a3);
-    const float32x4_t a_im1 = vuzp2q_f32(a2, a3);
-    const float32x4_t y2 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(y_be + ay_off + 32u)));
-    const float32x4_t y3 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(y_be + ay_off + 48u)));
+    const float32x4x2_t a1_raw = vld2q_f32(reinterpret_cast<const float*>(a_be + ay_off + 32u));
+    const float32x4_t a_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[0])));
+    const float32x4_t a_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[1])));
+    const float32x4x2_t y1_raw = vld2q_f32(reinterpret_cast<const float*>(y_be + ay_off + 32u));
+    const float32x4_t y_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[0])));
+    const float32x4_t y_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[1])));
     const float32x4_t prod_re1 = vfmsq_f32(vmulq_f32(h_re1, a_re1), h_im1, a_im1);
     const float32x4_t prod_im1 = vfmaq_f32(vmulq_f32(h_im1, a_re1), h_re1, a_im1);
-    vst1q_u8(y_be + ay_off + 32u, vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y2, vzip1q_f32(prod_re1, prod_im1)))));
-    vst1q_u8(y_be + ay_off + 48u, vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y3, vzip2q_f32(prod_re1, prod_im1)))));
+    const float32x4x2_t out1 = {{
+        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re1, prod_re1)))),
+        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im1, prod_im1)))),
+    }};
+    vst2q_f32(reinterpret_cast<float*>(y_be + ay_off + 32u), out1);
   }
 #else
   const uint32_t pairs = uint32_t(blocks) << 4;
@@ -2682,6 +2795,7 @@ inline uint32_t LoadBeU32(const uint8_t* p) noexcept {
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(64) uint8_t a_be[256]{}, y_nat[256]{}, y_ref[256]{}, ir0_be[128]{}, ir1_be[128]{};
   for (u32 k = 0; k < 32u; ++k) {
     StoreBeF32(a_be + (k << 3), std::sin(0.31f * float(k)));
@@ -3136,6 +3250,7 @@ inline void SelfTestCase(int& failures) {
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   int failures = 0;
   SelfTestCase<1>(failures);
   SelfTestCase<2>(failures);
@@ -3358,7 +3473,12 @@ inline float32x4_t Log2Fast(float32x4_t x) noexcept {
       vsubq_u32(vorrq_u32(vandq_u32(adj, vdupq_n_u32(0x007FFFFFu)), vdupq_n_u32(0x3F800000u)), vdupq_n_u32(0x004AFB0Du));
   const float32x4_t m = vreinterpretq_f32_u32(mant_i);
   const float32x4_t one = vdupq_n_f32(1.0f);
-  const float32x4_t z = vdivq_f32(vsubq_f32(m, one), vaddq_f32(m, one));
+  const float32x4_t num = vsubq_f32(m, one);
+  const float32x4_t den = vaddq_f32(m, one);
+  float32x4_t inv = vrecpeq_f32(den);
+  inv = vmulq_f32(inv, vrecpsq_f32(den, inv));
+  inv = vmulq_f32(inv, vrecpsq_f32(den, inv));
+  const float32x4_t z = vmulq_f32(num, inv);
   const float32x4_t z2 = vmulq_f32(z, z);
   // log2(m) = (2/ln2) * z * (1 + z2*(1/3 + z2*(1/5 + z2/7)))
   float32x4_t poly = vfmaq_f32(vdupq_n_f32(0.2f), z2, vdupq_n_f32(1.0f / 7.0f));
@@ -3452,11 +3572,15 @@ inline float32x4_t Exp2Fast(float32x4_t y) noexcept {
   constexpr uint32_t kDcBits = 0x219392EFu;
   float dc;
   std::memcpy(&dc, &kDcBits, 4);
+  const float att_km1 = att_k - 1.0f;
+  const float rel_km1 = rel_k - 1.0f;
   float cur = cur_io;
   for (uint32_t i = 0; i < 256u; ++i) {
     const float g = buf_le[i];
-    const float k = (g < cur) ? att_k : rel_k;
-    cur = std::fmaf(k, g, dc) - (k - 1.0f) * cur;
+    const bool atk = g < cur;
+    const float k = atk ? att_k : rel_k;
+    const float km1 = atk ? att_km1 : rel_km1;
+    cur = std::fmaf(k, g, dc) - km1 * cur;
     buf_le[i] = cur;
   }
   cur_io = cur;
@@ -3488,6 +3612,7 @@ inline float32x4_t Exp2Fast(float32x4_t y) noexcept {
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   int failures = 0;
   constexpr uint32_t kDcBits = 0x219392EFu;
   float dc;
@@ -3762,9 +3887,14 @@ inline void Impl(PPCContext& __restrict ctx, uint8_t* base, uint32_t r3, uint32_
   ctx.fpscr.disableFlushMode();
 }
 
-inline void RunSelfTest() {
+inline void RunSelfTest(uint8_t* base) {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(64) uint8_t buf_orig[4096]{}, buf_nat[4096]{};
   int failures = 0;
+  if (REX_LOAD_U32(0x82004F98u) != 0u || REX_LOAD_U32(0x8209D018u) != 0x3B800000u) {
+    ++failures;
+    REXLOG_ERROR("[hot] DIFFERENCE sub_82AA02B0 ro consts");
+  }
   auto test_case = [&](const char* label, uint16_t start_idx) {
     std::memset(buf_orig, 0, sizeof(buf_orig));
     constexpr u32 kObj = 0x300u;
@@ -3793,11 +3923,49 @@ inline void RunSelfTest() {
       }
     }
     std::memcpy(buf_nat, buf_orig, sizeof(buf_orig));
-    PPCContext orig{}, nat{};
-    orig.r1.u64 = nat.r1.u64 = 0x200u;
-    orig.r3.u64 = nat.r3.u64 = kObj;
-    orig.r4.u64 = nat.r4.u64 = kDesc;
-    ::__imp__sub_82AA02B0(orig, buf_orig);
+    // Scalar reference on buf_orig (avoids stack base crashing RexRoCheck on guest 0x82xxxxxx)
+    {
+      uint8_t* st = buf_orig + kObj;
+      const uint32_t stride_bytes = uint32_t(LoadBeU16(buf_orig + kDesc + 14u)) << 2;
+      const uint32_t data_va = LoadBeU32(buf_orig + kDesc + 4u);
+      const float inv_win = 1.0f / 4.0f;
+      for (uint32_t ch = 0; ch < 2u; ++ch) {
+        const uint8_t* ch_be = buf_orig + ((data_va + ch * stride_bytes) & ~0xFu);
+        float sum_sq = 0.0f, peak = 0.0f;
+        for (uint32_t k = 0; k < 16u; ++k) {
+          for (uint32_t j = 0; j < 4u; ++j) {
+            const float v = std::fabs(LoadBeF32(ch_be + (k << 6) + (j << 2)));
+            sum_sq = std::fmaf(v, v, sum_sq);
+            if (v > peak) peak = v;
+          }
+        }
+        const float val = ((4.0f * sum_sq) * (1.0f / 256.0f)) * inv_win;
+        const uint32_t slot = (ch * 4u + start_idx) << 2;
+        const uint32_t ch_off = ch << 2;
+        const float old_rms = LoadBeF32(buf_orig + kObj + 400u + slot);
+        float cur_rms = LoadBeF32(st + 272u + ch_off) + (val - old_rms);
+        if (cur_rms < 0.0f) cur_rms = 0.0f;
+        StoreBeF32(st + 272u + ch_off, cur_rms);
+        StoreBeF32(st + 240u + ch_off, LoadBeF32(st + 240u + ch_off) + val);
+        StoreBeF32(st + 304u + ch_off, peak);
+        if (peak > LoadBeF32(st + 336u + ch_off)) StoreBeF32(st + 336u + ch_off, peak);
+        StoreBeF32(buf_orig + kObj + 464u + slot, peak);
+        StoreBeF32(buf_orig + kObj + 400u + slot, val);
+      }
+      if (start_idx == 3u) {
+        for (uint32_t ch = 0; ch < 2u; ++ch) {
+          const uint32_t ch_off = ch << 2;
+          StoreBeF32(st + 272u + ch_off, LoadBeF32(st + 240u + ch_off));
+          StoreBeF32(st + 240u + ch_off, 0.0f);
+        }
+      }
+      StoreBeU16(st + 388u, uint16_t((start_idx + 1u) % 4u));
+    }
+    PPCContext nat{};
+    nat.fpscr.InitHost();
+    nat.r1.u64 = 0x200u;
+    nat.r3.u64 = kObj;
+    nat.r4.u64 = kDesc;
     Impl(nat, buf_nat, kObj, kDesc);
     for (u32 off = 240u; off < 528u; off += 4u) {
       if (off == 388u) continue;
@@ -3827,8 +3995,8 @@ inline void Native(PPCContext& __restrict ctx, uint8_t* base) noexcept {
   static std::atomic<bool> tested_done{false};
   if (!tested_done.load(std::memory_order_acquire)) [[unlikely]] {
     static std::once_flag tested;
-    std::call_once(tested, [] {
-      RunSelfTest();
+    std::call_once(tested, [&] {
+      RunSelfTest(base);
       tested_done.store(true, std::memory_order_release);
     });
   }
@@ -3938,29 +4106,40 @@ inline void StoreBeF32(uint8_t* p, float f) noexcept {
   frac_io = frac;
 }
 
-inline void RunSelfTest() {
+inline void RunSelfTest(uint8_t* base) {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(64) uint8_t buf_orig[4096]{}, buf_nat[4096]{};
   int failures = 0;
+  if (REX_LOAD_U32(0x82125214u) != 0x377FFC9Cu) {
+    ++failures;
+    REXLOG_ERROR("[hot] DIFFERENCE sub_82A8BBC0 inv const={:#x}", REX_LOAD_U32(0x82125214u));
+  }
+  constexpr uint32_t kInvBits = 0x377FFC9Cu;
+  float inv_65536;
+  std::memcpy(&inv_65536, &kInvBits, 4);
   auto test_case = [&](const char* label, u32 count, u32 init_idx, u16 init_frac, u32 step) {
     std::memset(buf_orig, 0, sizeof(buf_orig));
     constexpr u32 kSrc = 0x400u, kDst = 0xA00u, kIdx = 0x300u, kFrac = 0x304u;
     for (u32 i = 0; i < 256u; ++i) {
       StoreBeF32(buf_orig + kSrc + (i << 2), std::sin(0.17f * float(i)) * 0.8f);
     }
-    const u32 idx_be = __builtin_bswap32(init_idx);
-    const u32 frac_be = __builtin_bswap32(uint32_t(init_frac) << 16);
-    std::memcpy(buf_orig + kIdx, &idx_be, 4);
-    std::memcpy(buf_orig + kFrac, &frac_be, 4);
     std::memcpy(buf_nat, buf_orig, sizeof(buf_orig));
-    PPCContext orig{};
-    orig.r1.u64 = 0x200u;
-    orig.r3.u64 = count;
-    orig.r4.u64 = kSrc;
-    orig.r5.u64 = kDst;
-    orig.r6.u64 = kIdx;
-    orig.r7.u64 = kFrac;
-    orig.r8.u64 = step;
-    ::__imp__sub_82A8BBC0(orig, buf_orig);
+    {
+      uint32_t idx = init_idx;
+      uint32_t frac = init_frac;
+      for (u32 i = 0; i < count; ++i) {
+        const float a = LoadBeF32(buf_orig + kSrc + (idx << 2));
+        const float b = LoadBeF32(buf_orig + kSrc + ((idx + 1u) << 2));
+        StoreBeF32(buf_orig + kDst + (i << 2), std::fmaf(b - a, float(frac) * inv_65536, a));
+        const uint32_t next = frac + step;
+        idx += next >> 16;
+        frac = next & 0xFFFFu;
+      }
+      const u32 out_idx = __builtin_bswap32(idx);
+      const u32 out_frac = __builtin_bswap32(frac << 16);
+      std::memcpy(buf_orig + kIdx, &out_idx, 4);
+      std::memcpy(buf_orig + kFrac, &out_frac, 4);
+    }
 
     uint32_t idx = init_idx;
     uint32_t frac = init_frac;
@@ -3999,8 +4178,8 @@ inline void Native(PPCContext& __restrict ctx, uint8_t* base) noexcept {
   static std::atomic<bool> tested_done{false};
   if (!tested_done.load(std::memory_order_acquire)) [[unlikely]] {
     static std::once_flag tested;
-    std::call_once(tested, [] {
-      RunSelfTest();
+    std::call_once(tested, [&] {
+      RunSelfTest(base);
       tested_done.store(true, std::memory_order_release);
     });
   }
@@ -4094,6 +4273,7 @@ inline void StoreBeF32(uint8_t* p, float f) noexcept {
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(128) uint8_t buf_orig[4096]{}, buf_nat[4096]{};
   int failures = 0;
   auto test_case = [&](const char* label, u32 dst_va, u32 src_va, u32 count, double g0, double dg) {
@@ -4102,14 +4282,16 @@ inline void RunSelfTest() {
       StoreBeF32(buf_orig + src_va + (i << 2), std::sin(0.13f * float(i)) * 0.7f);
     }
     std::memcpy(buf_nat, buf_orig, sizeof(buf_orig));
-    PPCContext orig{};
-    orig.r1.u64 = 0x200u;
-    orig.r3.u64 = dst_va;
-    orig.r4.u64 = src_va;
-    orig.r7.u64 = count;
-    orig.f1.f64 = g0;
-    orig.f2.f64 = dg;
-    ::__imp__sub_82A85B58(orig, buf_orig);
+    {
+      const float fg0 = float(g0), fdg = float(dg);
+      for (u32 i = 0; i < 64u; ++i) {
+        StoreBeF32(buf_orig + dst_va + (i << 2), LoadBeF32(buf_orig + src_va + (i << 2)) * std::fmaf(fdg, float(i), fg0));
+      }
+      const float gc = std::fmaf(fdg, 64.0f, fg0);
+      for (u32 i = 64u; i < count; ++i) {
+        StoreBeF32(buf_orig + dst_va + (i << 2), LoadBeF32(buf_orig + src_va + (i << 2)) * gc);
+      }
+    }
     GainRampFast(buf_nat + dst_va, buf_nat + src_va, count, float(g0), float(dg));
     for (u32 i = 0; i < count; ++i) {
       const float e = LoadBeF32(buf_orig + dst_va + (i << 2));
@@ -4260,6 +4442,7 @@ inline float32x4_t Cross3(float32x4_t a, float32x4_t b) noexcept {
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(64) uint8_t buf_orig[512]{}, buf_nat[512]{};
   int failures = 0;
   auto test_case = [&](const char* label, u32 dst_va, u32 a_va, u32 b_va) {
@@ -4272,6 +4455,7 @@ inline void RunSelfTest() {
     }
     std::memcpy(buf_nat, buf_orig, sizeof(buf_orig));
     PPCContext orig{};
+    orig.fpscr.InitHost();
     orig.r3.u64 = dst_va;
     orig.r4.u64 = a_va;
     orig.r5.u64 = b_va;
@@ -4485,6 +4669,7 @@ inline void Transpose4x4(float32x4_t r0, float32x4_t r1, float32x4_t r2, float32
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(64) uint8_t buf_orig[2048]{}, buf_nat[2048]{};
   constexpr u32 kPos = 0x400u, kCon = 0x600u;
   const float pts[8][4] = {
@@ -4514,6 +4699,7 @@ inline void RunSelfTest() {
   std::memcpy(buf_nat, buf_orig, sizeof(buf_orig));
 
   PPCContext orig{};
+  orig.fpscr.InitHost();
   orig.r1.u64 = 0x200u;
   orig.r3.u64 = kPos;
   orig.r4.u64 = kPos;
@@ -4650,6 +4836,7 @@ inline uint16_t LoadBeU16(const uint8_t* p) noexcept {
 }
 
 inline void RunSelfTest() {
+  ScopedSelfTestFpscr fpscr_guard;
   alignas(64) uint8_t buf[1024]{};
   const float w[4] = {0.35f, -0.5f, 0.75f, 0.25f};
   for (u32 v = 0; v < 4u; ++v) {

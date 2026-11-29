@@ -61,7 +61,18 @@ DEF = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
 MEMCALL_WRAP = re.compile(r'\bREX_MEM(?:CPY|SET)_CONST\(\d+, ((?:__imp__)?sub_[0-9A-F]{8}\(ctx, base\))\);')
 
 
+# tools/inline_leaves.py writes a call of a tiny leaf of another file as REX_INL(sub_X)(ctx, base); (the calling file's
+# own static copy inl_sub_X). A localized copy lives in another file, where no inl_ copy exists, and CALL must see it as
+# a call (its registers synced around it): the plain call, the same code.
+INL_CALL = re.compile(r'\bREX_INL\((sub_[0-9A-F]+)\)\(ctx, base\)')
+
+
+def plain_inl(text):
+    return INL_CALL.sub(r'\1(ctx, base)', text) if 'REX_INL' in text else text
+
+
 def plain_calls(text):
+    text = plain_inl(text)
     return MEMCALL_WRAP.sub(r'\1;', text) if 'REX_MEM' in text else text
 
 
@@ -236,7 +247,7 @@ def find_body(gen, name, keep_memcalls=False):
         text = open(path, encoding='utf-8', errors='replace').read()
         m = re.search(r'^DEFINE_REX_FUNC\(' + name + r'\) \{\n(.*?)^\}\n', text, re.S | re.M)
         if m:
-            body = m.group(1) if keep_memcalls else plain_calls(m.group(1))
+            body = plain_inl(m.group(1)) if keep_memcalls else plain_calls(m.group(1))
             return unleaf(body), path
     return None, None
 

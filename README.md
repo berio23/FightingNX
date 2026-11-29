@@ -54,7 +54,7 @@ game data that you legally obtained and dumped yourself.
    C++, a Windows SDK, and [C++ Clang tools for Windows](https://learn.microsoft.com/cpp/build/clang-support-msbuild).
    Use CMake 3.31 or newer and Ninja. The installer uses the copies in Visual Studio or on your PATH.
 2. Install [devkitPro for Windows](https://devkitpro.org/wiki/Getting_Started). In its MSYS2 shell, install
-   `switch-dev deko3d switch-libexpat switch-libzstd switch-zlib make zstd mingw-w64-clang-x86_64-clang`
+   `switch-dev deko3d switch-libexpat switch-libzstd switch-zlib make zstd`
    with `pacman -S --needed`. The first build also downloads the pinned SDK and shader tool dependencies.
 3. Double-click **Install FightingNX.cmd**. Select the extracted game folder containing `default.xex`, `data` and
    `databigs`, and your devkitPro folder. This build supports media ID `2DC50868`, executable version `0.0.0.3`.

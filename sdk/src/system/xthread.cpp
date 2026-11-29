@@ -70,8 +70,14 @@ std::atomic<int32_t> g_guest_core_preferred{-1};
 std::atomic<uint32_t> g_guest_layout_gen{0};
 std::atomic<int32_t> g_guest_main_core{0};
 std::atomic<uint32_t> g_audio_job_thread_id{0};
+std::atomic<uint32_t> g_sim_thread_id{0};
+std::atomic<uint32_t> g_render_thread_id{0};
+std::atomic<uint32_t> g_job0_thread_id{0};
+std::atomic<uint32_t> g_job2_thread_id{0};
+std::atomic<uint32_t> g_job3_thread_id{0};
 thread_local uint32_t t_layout_applied = 0;
 thread_local uint8_t t_guest_kind = 0;
+thread_local uint8_t t_fnc_role_applied = 0;
 }  // namespace
 #endif
 
@@ -82,10 +88,20 @@ namespace rex::system {
 void ApplyGuestCoreLayoutAtWait() {
 #if REX_PLATFORM_SWITCH
   XThread* self = XThread::GetCurrentThread();
+  const uint32_t tid = self ? self->thread_id() : 0;
   const auto is_audio_job = [&]() {
-    return self && self->thread_id() != 0 &&
-           self->thread_id() == g_audio_job_thread_id.load(std::memory_order_acquire);
+    return tid != 0 && tid == g_audio_job_thread_id.load(std::memory_order_acquire);
   };
+  const auto fnc_role = [&]() -> uint8_t {
+    if (!tid) return 0;
+    if (tid == g_sim_thread_id.load(std::memory_order_acquire)) return 1;
+    if (tid == g_render_thread_id.load(std::memory_order_acquire)) return 2;
+    if (tid == g_job0_thread_id.load(std::memory_order_acquire)) return 3;
+    if (tid == g_job2_thread_id.load(std::memory_order_acquire)) return 4;
+    if (tid == g_job3_thread_id.load(std::memory_order_acquire)) return 5;
+    return 0;
+  };
+  const uint8_t role = fnc_role();
 
   const uint32_t gen = g_guest_layout_gen.load(std::memory_order_acquire);
   if (gen != 0 && gen != t_layout_applied) {
@@ -96,9 +112,42 @@ void ApplyGuestCoreLayoutAtWait() {
     } else if (t_guest_kind == 2) {
       const uint32_t mask = g_guest_core_mask.load(std::memory_order_relaxed);
       if (mask) {
-        const int preferred = is_audio_job() ? 2 : g_guest_core_preferred.load(std::memory_order_relaxed);
+        int preferred = g_guest_core_preferred.load(std::memory_order_relaxed);
+        if (role == 5) {
+          preferred = (mask & 0x8) ? 3 : 2;  // Job Thread 3 takes the fourth core when the process has it
+        } else if (is_audio_job()) {
+          preferred = 2;
+        } else if (role == 2 || role == 4) {
+          preferred = 1;
+        } else if (role == 1 || role == 3) {
+          preferred = 0;
+        }
         RexSwitchSetCurrentThreadMask(preferred, mask);
       }
+    }
+  }
+
+  // fnc-nx: the fight simulation is fixed-step (sub_827C6180 mode 0: every tick advances exactly one period and the
+  // accumulator is clamped to one period), so every sim tick FGGameSim cannot run in time is lost game time (slow
+  // motion). FGGameSim prefers core 0 at the guest priority (raising it starved the jobs it waits on); FGGameRender and Job Thread
+  // 0/2/3 stay at 0x3B (the sim waits on those jobs) and are spread across cores 0/1/2. All stay below host audio
+  // (0x2B), the render/display threads (0x2C), RwAudioCore (0x2D) and Job Thread 4 (0x2E).
+  if (role != 0 && role != t_fnc_role_applied) {
+    t_fnc_role_applied = role;
+    const uint32_t mask = g_guest_core_mask.load(std::memory_order_relaxed);
+    const uint32_t effective_mask = mask ? mask : 0x7u;
+    if (role == 1) {
+      // Not raised above the job threads: FGGameSim waits on their jobs, and at 0x39 (wave 1, 2026-11-28) it spun
+      // at 78 % CPU instead of 45 % while they waited, with 81-110 late frames / 10 s and 70-100 audio dropouts.
+      RexSwitchSetCurrentThreadMask(0, effective_mask);
+    } else if (role == 2) {
+      RexSwitchSetCurrentThreadMask(1, effective_mask);
+    } else if (role == 3) {
+      RexSwitchSetCurrentThreadMask(0, effective_mask);
+    } else if (role == 4) {
+      RexSwitchSetCurrentThreadMask(1, effective_mask);
+    } else if (role == 5) {
+      RexSwitchSetCurrentThreadMask((effective_mask & 0x8) ? 3 : 2, effective_mask);
     }
   }
 
@@ -261,6 +310,16 @@ void XThread::set_name(const std::string_view name) {
     } else if (name.starts_with("Job Thread 4")) {
       g_audio_job_thread_id.store(thread_id_, std::memory_order_release);
       audio_mixer_priority_pending_.store(true, std::memory_order_release);
+    } else if (name.starts_with("FGGameSim")) {
+      g_sim_thread_id.store(thread_id_, std::memory_order_release);
+    } else if (name.starts_with("FGGameRender")) {
+      g_render_thread_id.store(thread_id_, std::memory_order_release);
+    } else if (name.starts_with("Job Thread 0")) {
+      g_job0_thread_id.store(thread_id_, std::memory_order_release);
+    } else if (name.starts_with("Job Thread 2")) {
+      g_job2_thread_id.store(thread_id_, std::memory_order_release);
+    } else if (name.starts_with("Job Thread 3")) {
+      g_job3_thread_id.store(thread_id_, std::memory_order_release);
     }
   }
 #endif
@@ -1641,3 +1700,8 @@ extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_m
   return 0;
 #endif
 }
+
+#if !REX_PLATFORM_SWITCH
+// fnc-nx: the Switch's is in core/threading_switch.cpp.
+extern "C" uint32_t RexSwitchProcessCoreMask() { return 0x7; }
+#endif

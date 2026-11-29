@@ -20,6 +20,10 @@
 #include <rex/platform.h>
 #include <rex/types.h>
 
+#if defined(__aarch64__) || REX_ARCH_ARM64
+#include <arm_neon.h>
+#endif
+
 namespace rex::audio::conversion {
 
 #if REX_ARCH_AMD64
@@ -110,6 +114,120 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
     _mm_storeu_ps(&output[(sample + 2) * 2], _mm_unpackhi_ps(left, right));
   }
 }
+#elif defined(__aarch64__) || REX_ARCH_ARM64
+inline void sequential_6_BE_to_interleaved_6_LE(float* output, const float* input,
+                                                size_t ch_sample_count, const SurroundMix& mix,
+                                                float gain) {
+  const float w[6] = {
+      gain, gain, mix.center * gain, mix.lfe * gain, mix.surround * gain, mix.surround * gain};
+  for (size_t sample = 0; sample < ch_sample_count; sample++) {
+    for (size_t channel = 0; channel < 6; channel++) {
+      const float v = rex::byte_swap(input[channel * ch_sample_count + sample]) * w[channel];
+      output[sample * 6 + channel] = std::clamp(v, -1.0f, 1.0f);
+    }
+  }
+}
+
+namespace detail {
+inline float32x4_t load_be_finite4(const float* p) noexcept {
+  const uint8x16_t raw = vld1q_u8(reinterpret_cast<const uint8_t*>(p));
+  const float32x4_t v = vreinterpretq_f32_u8(vrev32q_u8(raw));
+  // v - v == 0.0f holds iff v is finite; NaN/Inf yield NaN and mask to +0.0f.
+  const uint32x4_t finite_mask = vceqq_f32(vsubq_f32(v, v), vdupq_n_f32(0.0f));
+  return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(v), finite_mask));
+}
+}  // namespace detail
+
+inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* input,
+                                                size_t ch_sample_count, const StereoFold& fold,
+                                                float gain) {
+  const float scale = fold.scale * gain;
+  const float32x4_t vcenter = vdupq_n_f32(fold.center);
+  const float32x4_t vlfe = vdupq_n_f32(fold.lfe);
+  const float32x4_t vsurround = vdupq_n_f32(fold.surround);
+  const float32x4_t vscale = vdupq_n_f32(scale);
+  const float32x4_t vlo = vdupq_n_f32(-1.0f);
+  const float32x4_t vhi = vdupq_n_f32(1.0f);
+
+  size_t sample = 0;
+  for (; sample + 4 <= ch_sample_count; sample += 4) {
+    const float32x4_t fl = detail::load_be_finite4(&input[0 * ch_sample_count + sample]);
+    const float32x4_t fr = detail::load_be_finite4(&input[1 * ch_sample_count + sample]);
+    const float32x4_t fc = detail::load_be_finite4(&input[2 * ch_sample_count + sample]);
+    const float32x4_t lf = detail::load_be_finite4(&input[3 * ch_sample_count + sample]);
+    const float32x4_t bl = detail::load_be_finite4(&input[4 * ch_sample_count + sample]);
+    const float32x4_t br = detail::load_be_finite4(&input[5 * ch_sample_count + sample]);
+    const float32x4_t mid = vaddq_f32(vmulq_f32(fc, vcenter), vmulq_f32(lf, vlfe));
+    float32x4_t left = vmulq_f32(vaddq_f32(vaddq_f32(fl, mid), vmulq_f32(bl, vsurround)), vscale);
+    float32x4_t right = vmulq_f32(vaddq_f32(vaddq_f32(fr, mid), vmulq_f32(br, vsurround)), vscale);
+    left = vminq_f32(vmaxq_f32(left, vlo), vhi);
+    right = vminq_f32(vmaxq_f32(right, vlo), vhi);
+    const float32x4x2_t lr = {{left, right}};
+    vst2q_f32(&output[sample * 2], lr);
+  }
+  const auto load_finite = [](float be_sample) -> float {
+    const float v = rex::byte_swap(be_sample);
+    return std::isfinite(v) ? v : 0.0f;
+  };
+  for (; sample < ch_sample_count; sample++) {
+    const float fl = load_finite(input[0 * ch_sample_count + sample]);
+    const float fr = load_finite(input[1 * ch_sample_count + sample]);
+    const float fc = load_finite(input[2 * ch_sample_count + sample]);
+    const float lf = load_finite(input[3 * ch_sample_count + sample]);
+    const float bl = load_finite(input[4 * ch_sample_count + sample]);
+    const float br = load_finite(input[5 * ch_sample_count + sample]);
+    const float mid = fc * fold.center + lf * fold.lfe;
+    output[sample * 2] = std::clamp((fl + mid + bl * fold.surround) * scale, -1.0f, 1.0f);
+    output[sample * 2 + 1] = std::clamp((fr + mid + br * fold.surround) * scale, -1.0f, 1.0f);
+  }
+}
+
+inline void sequential_6_BE_to_interleaved_2_LE_accumulate(float* stereo_accum, const float* input,
+                                                           size_t ch_sample_count,
+                                                           const StereoFold& fold, float gain) {
+  const float scale = fold.scale * gain;
+  const float32x4_t vcenter = vdupq_n_f32(fold.center);
+  const float32x4_t vlfe = vdupq_n_f32(fold.lfe);
+  const float32x4_t vsurround = vdupq_n_f32(fold.surround);
+  const float32x4_t vscale = vdupq_n_f32(scale);
+  const float32x4_t vlo = vdupq_n_f32(-1.0f);
+  const float32x4_t vhi = vdupq_n_f32(1.0f);
+
+  size_t sample = 0;
+  for (; sample + 4 <= ch_sample_count; sample += 4) {
+    const float32x4_t fl = detail::load_be_finite4(&input[0 * ch_sample_count + sample]);
+    const float32x4_t fr = detail::load_be_finite4(&input[1 * ch_sample_count + sample]);
+    const float32x4_t fc = detail::load_be_finite4(&input[2 * ch_sample_count + sample]);
+    const float32x4_t lf = detail::load_be_finite4(&input[3 * ch_sample_count + sample]);
+    const float32x4_t bl = detail::load_be_finite4(&input[4 * ch_sample_count + sample]);
+    const float32x4_t br = detail::load_be_finite4(&input[5 * ch_sample_count + sample]);
+    const float32x4_t mid = vaddq_f32(vmulq_f32(fc, vcenter), vmulq_f32(lf, vlfe));
+    float32x4_t left = vmulq_f32(vaddq_f32(vaddq_f32(fl, mid), vmulq_f32(bl, vsurround)), vscale);
+    float32x4_t right = vmulq_f32(vaddq_f32(vaddq_f32(fr, mid), vmulq_f32(br, vsurround)), vscale);
+    left = vminq_f32(vmaxq_f32(left, vlo), vhi);
+    right = vminq_f32(vmaxq_f32(right, vlo), vhi);
+    float32x4x2_t dst = vld2q_f32(&stereo_accum[sample * 2]);
+    dst.val[0] = vaddq_f32(dst.val[0], left);
+    dst.val[1] = vaddq_f32(dst.val[1], right);
+    vst2q_f32(&stereo_accum[sample * 2], dst);
+  }
+  const auto load_finite = [](float be_sample) -> float {
+    const float v = rex::byte_swap(be_sample);
+    return std::isfinite(v) ? v : 0.0f;
+  };
+  for (; sample < ch_sample_count; sample++) {
+    const float fl = load_finite(input[0 * ch_sample_count + sample]);
+    const float fr = load_finite(input[1 * ch_sample_count + sample]);
+    const float fc = load_finite(input[2 * ch_sample_count + sample]);
+    const float lf = load_finite(input[3 * ch_sample_count + sample]);
+    const float bl = load_finite(input[4 * ch_sample_count + sample]);
+    const float br = load_finite(input[5 * ch_sample_count + sample]);
+    const float mid = fc * fold.center + lf * fold.lfe;
+    stereo_accum[sample * 2] += std::clamp((fl + mid + bl * fold.surround) * scale, -1.0f, 1.0f);
+    stereo_accum[sample * 2 + 1] +=
+        std::clamp((fr + mid + br * fold.surround) * scale, -1.0f, 1.0f);
+  }
+}
 #else
 inline void sequential_6_BE_to_interleaved_6_LE(float* output, const float* input,
                                                 size_t ch_sample_count, const SurroundMix& mix,
@@ -145,6 +263,30 @@ inline void sequential_6_BE_to_interleaved_2_LE(float* output, const float* inpu
     const float mid = fc * fold.center + lf * fold.lfe;
     output[sample * 2] = std::clamp((fl + mid + bl * fold.surround) * scale, -1.0f, 1.0f);
     output[sample * 2 + 1] = std::clamp((fr + mid + br * fold.surround) * scale, -1.0f, 1.0f);
+  }
+}
+#endif
+
+#if !defined(__aarch64__) && !REX_ARCH_ARM64
+inline void sequential_6_BE_to_interleaved_2_LE_accumulate(float* stereo_accum, const float* input,
+                                                           size_t ch_sample_count,
+                                                           const StereoFold& fold, float gain) {
+  const float scale = fold.scale * gain;
+  const auto load_finite = [](float be_sample) -> float {
+    const float v = rex::byte_swap(be_sample);
+    return std::isfinite(v) ? v : 0.0f;
+  };
+  for (size_t sample = 0; sample < ch_sample_count; sample++) {
+    const float fl = load_finite(input[0 * ch_sample_count + sample]);
+    const float fr = load_finite(input[1 * ch_sample_count + sample]);
+    const float fc = load_finite(input[2 * ch_sample_count + sample]);
+    const float lf = load_finite(input[3 * ch_sample_count + sample]);
+    const float bl = load_finite(input[4 * ch_sample_count + sample]);
+    const float br = load_finite(input[5 * ch_sample_count + sample]);
+    const float mid = fc * fold.center + lf * fold.lfe;
+    stereo_accum[sample * 2] += std::clamp((fl + mid + bl * fold.surround) * scale, -1.0f, 1.0f);
+    stereo_accum[sample * 2 + 1] +=
+        std::clamp((fr + mid + br * fold.surround) * scale, -1.0f, 1.0f);
   }
 }
 #endif

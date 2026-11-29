@@ -64,7 +64,7 @@ def build_environment(devkit):
                 "libnx/include/deko3d.h", "libnx/lib/libdeko3d.a",
                 "portlibs/switch/lib/libexpat.a", "portlibs/switch/lib/libzstd.a",
                 "portlibs/switch/lib/libz.a",
-                "msys2/clang64/bin/clang++.exe", "msys2/usr/bin/make.exe", "msys2/usr/bin/zstd.exe")
+                "msys2/usr/bin/make.exe", "msys2/usr/bin/zstd.exe")
     missing = [file for file in required if not (devkit / file).is_file()]
     if missing:
         raise ValueError("Install the devkitPro packages in the README. Missing " + ", ".join(missing))
@@ -207,6 +207,162 @@ def capture(game, env):
         cwd=PC, env=env)
 
 
+def _clear_stale_cmake_cache(build_dir, cxx_compiler):
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return
+    try:
+        lines = cache.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    expected = f"CMAKE_CXX_COMPILER:STRING={cxx_compiler}"
+    for line in lines:
+        if line.startswith("CMAKE_CXX_COMPILER:") and line != expected:
+            cache.unlink(missing_ok=True)
+            break
+
+
+def _write_uam_win32_includes(include_dir):
+    include_dir.mkdir(parents=True, exist_ok=True)
+    (include_dir / "pthread.h").write_text(
+        """#pragma once
+/* Minimal Windows host-Clang mutex shim for single-threaded uam_tool builds. */
+typedef struct {
+  volatile long locked;
+} pthread_mutex_t;
+
+typedef struct {
+  int type;
+} pthread_mutexattr_t;
+
+enum { PTHREAD_MUTEX_NORMAL = 0, PTHREAD_MUTEX_RECURSIVE = 1 };
+#define PTHREAD_MUTEX_INITIALIZER {0}
+
+static inline int pthread_mutexattr_init(pthread_mutexattr_t *a) {
+  a->type = PTHREAD_MUTEX_NORMAL;
+  return 0;
+}
+static inline int pthread_mutexattr_settype(pthread_mutexattr_t *a, int type) {
+  a->type = type;
+  return 0;
+}
+static inline int pthread_mutexattr_destroy(pthread_mutexattr_t *a) {
+  (void)a;
+  return 0;
+}
+static inline int pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *a) {
+  (void)a;
+  m->locked = 0;
+  return 0;
+}
+static inline int pthread_mutex_destroy(pthread_mutex_t *m) {
+  (void)m;
+  return 0;
+}
+static inline int pthread_mutex_lock(pthread_mutex_t *m) {
+  while (__atomic_exchange_n(&m->locked, 1, __ATOMIC_ACQUIRE) != 0) {
+  }
+  return 0;
+}
+static inline int pthread_mutex_unlock(pthread_mutex_t *m) {
+  __atomic_store_n(&m->locked, 0, __ATOMIC_RELEASE);
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    (include_dir / "getopt.h").write_text(
+        """#pragma once
+/* Minimal getopt_long shim for uam_tool when built with Windows host Clang. */
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { no_argument = 0, required_argument = 1, optional_argument = 2 };
+
+struct option {
+  const char *name;
+  int has_arg;
+  int *flag;
+  int val;
+};
+
+static char *optarg = NULL;
+static int optind = 1;
+static int opterr = 1;
+static int optopt = 0;
+
+static inline int getopt_long(int argc, char *const argv[], const char *optstring,
+                              const struct option *longopts, int *longindex) {
+  (void)opterr;
+  optarg = NULL;
+  if (optind >= argc || !argv[optind]) return -1;
+  const char *arg = argv[optind];
+  if (arg[0] != '-' || arg[1] == '\\0') return -1;
+  if (arg[1] == '-') {
+    if (arg[2] == '\\0') {
+      ++optind;
+      return -1;
+    }
+    const char *name = arg + 2;
+    const char *eq = strchr(name, '=');
+    size_t len = eq ? (size_t)(eq - name) : strlen(name);
+    for (int i = 0; longopts && longopts[i].name; ++i) {
+      if (strncmp(name, longopts[i].name, len) == 0 && longopts[i].name[len] == '\\0') {
+        if (longindex) *longindex = i;
+        ++optind;
+        if (longopts[i].has_arg == required_argument) {
+          if (eq) {
+            optarg = (char *)(eq + 1);
+          } else if (optind < argc) {
+            optarg = argv[optind++];
+          } else {
+            optopt = longopts[i].val;
+            return '?';
+          }
+        } else if (longopts[i].has_arg == optional_argument && eq) {
+          optarg = (char *)(eq + 1);
+        }
+        if (longopts[i].flag) {
+          *longopts[i].flag = longopts[i].val;
+          return 0;
+        }
+        return longopts[i].val;
+      }
+    }
+    return '?';
+  }
+  char c = arg[1];
+  const char *spec = optstring ? strchr(optstring, c) : NULL;
+  if (!spec) {
+    optopt = (unsigned char)c;
+    ++optind;
+    return '?';
+  }
+  ++optind;
+  if (spec[1] == ':') {
+    if (arg[2] != '\\0') {
+      optarg = (char *)(arg + 2);
+    } else if (optind < argc) {
+      optarg = argv[optind++];
+    } else {
+      optopt = (unsigned char)c;
+      return '?';
+    }
+  }
+  return (unsigned char)c;
+}
+
+#ifdef __cplusplus
+}
+#endif
+""",
+        encoding="utf-8",
+    )
+
+
 def host_shader_tools(devkit, env):
     tools = ROOT / "out/deko3d_tools"
     spirv_cross = tools / "spirv-cross-build"
@@ -214,11 +370,26 @@ def host_shader_tools(devkit, env):
     if (spirv_cross / "spirv-cross.exe").is_file() and (uam / "uam.exe").is_file():
         return
     stage("Building the shader tools")
-    clang = devkit / "msys2/clang64/bin"
-    compile_env = dict(env, PATH=os.pathsep.join((str(clang), env["PATH"])))
-    common = (f"-DCMAKE_C_COMPILER={(clang / 'clang.exe').as_posix()}",
-              f"-DCMAKE_CXX_COMPILER={(clang / 'clang++.exe').as_posix()}",
-              "-DCMAKE_EXE_LINKER_FLAGS=-static", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
+    msys2_clang = devkit / "msys2/clang64/bin"
+    use_msys2_clang = (msys2_clang / "clang.exe").is_file() and (msys2_clang / "clang++.exe").is_file()
+    if use_msys2_clang:
+        compile_env = dict(env, PATH=os.pathsep.join((str(msys2_clang), env["PATH"])))
+        c_compiler = (msys2_clang / "clang.exe").as_posix()
+        cxx_compiler = (msys2_clang / "clang++.exe").as_posix()
+        common = (f"-DCMAKE_C_COMPILER={c_compiler}", f"-DCMAKE_CXX_COMPILER={cxx_compiler}",
+                  "-DCMAKE_EXE_LINKER_FLAGS=-static", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
+        uam_options = common
+    else:
+        compile_env = env
+        c_compiler = Path(shutil.which("clang", path=env["PATH"])).as_posix()
+        cxx_compiler = Path(shutil.which("clang++", path=env["PATH"])).as_posix()
+        common = (f"-DCMAKE_C_COMPILER={c_compiler}", f"-DCMAKE_CXX_COMPILER={cxx_compiler}",
+                  "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
+        win32_inc = OUT / "uam-win32-include"
+        _write_uam_win32_includes(win32_inc)
+        uam_flags = f'-DYY_NO_UNISTD_H -DNOMINMAX -DWIN32_LEAN_AND_MEAN -Dstrtok_r=strtok_s -isystem "{win32_inc.as_posix()}"'
+        uam_options = (*common, f"-DCMAKE_C_FLAGS={uam_flags}", f"-DCMAKE_CXX_FLAGS={uam_flags}")
+
     if not (spirv_cross / "spirv-cross.exe").is_file():
         source = OUT / "SPIRV-Cross"
         if not (source / "CMakeLists.txt").is_file():
@@ -226,12 +397,14 @@ def host_shader_tools(devkit, env):
             run("git", "init", "-q", source, env=env)
             run("git", "-C", source, "fetch", "--depth=1",
                 "https://github.com/KhronosGroup/SPIRV-Cross.git", SPIRV_CROSS, env=env)
-            run("git", "-C", source, "checkout", "--detach", "FETCH_HEAD", env=env)
+            run("git", "-c", "core.longpaths=true", "-C", source, "checkout", "--detach", "FETCH_HEAD", env=env)
+        _clear_stale_cmake_cache(spirv_cross, cxx_compiler)
         cmake(source, spirv_cross, *common, "-DSPIRV_CROSS_ENABLE_TESTS=OFF",
               "-DSPIRV_CROSS_ENABLE_C_API=OFF", env=compile_env)
         compile_target(spirv_cross, "spirv-cross", env=compile_env)
     if not (uam / "uam.exe").is_file():
-        cmake(ROOT / "app/thirdparty/uam", uam, *common, env=compile_env)
+        _clear_stale_cmake_cache(uam, cxx_compiler)
+        cmake(ROOT / "app/thirdparty/uam", uam, *uam_options, env=compile_env)
         compile_target(uam, "uam_tool", env=compile_env)
 
 

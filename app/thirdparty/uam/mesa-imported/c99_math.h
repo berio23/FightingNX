@@ -119,7 +119,10 @@ exp2(double d)
 /*
  * signbit() is a macro on Linux.  Not available on Windows.
  */
-#ifndef signbit
+#if defined(__cplusplus) && defined(_MSC_VER)
+#include <cmath>
+using std::signbit;
+#elif !defined(signbit)
 #define signbit(x) ((x) < 0.0f)
 #endif
 

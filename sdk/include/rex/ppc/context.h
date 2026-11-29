@@ -157,8 +157,6 @@ constexpr uint32_t kRoundDown = 0x03;
 constexpr uint32_t kRoundMask = 0x03;
 
 struct FPSCRRegister {
-  uint32_t csr;
-
   static constexpr size_t HostToGuest[] = {kRoundNearest, kRoundDown, kRoundUp, kRoundTowardZero};
 
   using Platform = platform::FPSCRPlatform;
@@ -169,8 +167,25 @@ struct FPSCRRegister {
   // Bits the guest owns; the rest is host policy seeded by InitHost.
   static constexpr uint32_t GuestMask = uint32_t(RoundMaskVal) | uint32_t(FlushMask);
 
+  // Default host exception policy so local value-initialized contexts (PPCContext{})
+  // never unmask x86-64 SSE exceptions when FlushMask/RoundMaskVal are toggled.
+#if defined(__x86_64__) || defined(_M_X64)
+  static constexpr uint32_t kDefaultCsr = Platform::ExceptionMask;
+  static_assert((Platform::ExceptionMask & GuestMask) == 0);
+#else
+  static constexpr uint32_t kDefaultCsr = 0;
+#endif
+
+  uint32_t csr = kDefaultCsr;
+
   inline uint32_t getcsr() noexcept { return Platform::getcsr(); }
-  inline void setcsr(uint32_t csr) noexcept { Platform::setcsr(csr); }
+  inline void setcsr(uint32_t next_csr) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    // Defense-in-depth: never unmask host SSE exceptions even if csr came from memset/zeroed memory.
+    next_csr |= Platform::ExceptionMask;
+#endif
+    Platform::setcsr(next_csr);
+  }
 
   // Restoring the whole word would unmask every FP exception when csr is 0.
   inline void restoreGuestBits(uint32_t saved) noexcept {

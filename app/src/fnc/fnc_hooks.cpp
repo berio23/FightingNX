@@ -4,6 +4,10 @@
 // Recompiled functions are weak symbols; defining one here replaces it, and
 // __imp__<name> is always the original.
 
+#include <atomic>
+#include <chrono>
+#include <cstring>
+
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ppc.h>
@@ -46,6 +50,32 @@ extern "C" void sub_822A9570(PPCContext& __restrict ctx, uint8_t* base) {
   __imp__sub_822A9570(ctx, base);
   g_fnc_in_30hz_timer = false;
 }
+// fnc-nx (2026-11-29): the fixed-rate timers' updates per second, by mode, every 10 s ([FNC timing] ticks). sub_827C6180
+// updates one timer (r3): mode (+56) 0 is the fixed simulation timer, which advances exactly one period (+72) a call
+// and drops any time past one period, so its updates a second are the fight's simulation ticks a second (60 retail).
+extern "C" void __imp__sub_827C6180(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_827C6180(PPCContext& __restrict ctx, uint8_t* base) {
+  static std::atomic<uint32_t> s_calls[4];
+  static std::atomic<int64_t> s_window_start{0};
+  uint32_t mode;
+  std::memcpy(&mode, base + ctx.r3.u32 + 56, 4);
+  mode = __builtin_bswap32(mode);
+  s_calls[mode < 4 ? mode : 3].fetch_add(1, std::memory_order_relaxed);
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  int64_t start = s_window_start.load(std::memory_order_relaxed);
+  if (start == 0) {
+    s_window_start.compare_exchange_strong(start, now);
+  } else if (now - start >= 10000 && s_window_start.compare_exchange_strong(start, now)) {
+    const double secs = double(now - start) / 1000.0;
+    REXLOG_INFO("[FNC timing] ticks over {:.1f} s: simulation (mode 0) {:.1f}/s, frame (mode 1) {:.1f}/s, mode 2 "
+                "{:.1f}/s, mode 3+ {:.1f}/s",
+                secs, s_calls[0].exchange(0) / secs, s_calls[1].exchange(0) / secs, s_calls[2].exchange(0) / secs,
+                s_calls[3].exchange(0) / secs);
+  }
+  __imp__sub_827C6180(ctx, base);
+}
+
 extern "C" void __imp__sub_827C6380(PPCContext& __restrict ctx, uint8_t* base);
 extern "C" void sub_827C6380(PPCContext& __restrict ctx, uint8_t* base) {
   if (g_fnc_in_30hz_timer && ctx.f1.f64 == 30.0) {

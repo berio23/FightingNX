@@ -129,12 +129,14 @@ std::atomic<bool> g_running{false};
 std::atomic<uint64_t> g_last_vsync{0};  // the latest refresh (steady_clock ns)
 std::atomic<uint64_t> g_period{0};      // the refresh period (ns), averaged
 std::atomic<uint64_t> g_phase{0};       // the release after the refresh (ns)
+std::atomic<uint32_t> g_target_refreshes{1};
 
 // The limiter's releases, by the Swap of the frame each released.
 struct Release {
   uint64_t swap = 0;
   uint64_t at = 0;
   uint64_t anchor = 0;  // the refresh the release is a phase after (0: not anchored, a late frame)
+  uint32_t target_refreshes = 1;
 };
 constexpr uint32_t kReleases = 64;
 Release g_releases[kReleases];
@@ -146,6 +148,7 @@ struct Shown {
   uint64_t present_ns = 0;
   uint64_t input_ns = 0;
   uint64_t anchor = 0;
+  uint32_t target_refreshes = 1;
 };
 constexpr uint32_t kShown = 8;
 std::mutex g_mutex;  // g_shown*, g_releases, the sums: a few times a frame
@@ -223,7 +226,7 @@ uint64_t g_ceiling = 0, g_hold_until = 0;
 double Ms(uint64_t from, uint64_t to) { return to > from ? double(to - from) / 1e6 : 0.0; }
 
 // A displayed frame's refresh count from its anchor: the phase's measurement. Requires g_mutex.
-void PhaseFrame(uint32_t refreshes, uint64_t now) {
+void PhaseFrame(uint32_t refreshes, uint32_t target_refreshes, uint64_t now) {
   if (!REXCVAR_GET(banjo_display_phase_auto))
     return;
   const uint64_t max = uint64_t(REXCVAR_GET(banjo_display_phase_max_us)) * 1000;
@@ -239,10 +242,11 @@ void PhaseFrame(uint32_t refreshes, uint64_t now) {
   g_floor[g_floor_next] = refreshes;
   g_floor_next = (g_floor_next + 1) % kFloorFrames;
   g_floor_count = std::min(g_floor_count + 1, kFloorFrames);
+  const uint32_t allowed = std::max(floor, target_refreshes);
   const uint64_t phase = g_phase.load(std::memory_order_relaxed);
-  if (refreshes > floor && g_floor_count > 1) {
-    // Its image reached the display a refresh later than the frames before: back off, and stay there a while. The
-    // frames from here make the floor again (a scene that needs a refresh more settles at it).
+  if (refreshes > allowed && g_floor_count > 1) {
+    // Its image reached the display a refresh later than the target cadence / frames before: back off, and stay
+    // there a while. At 30 FPS (target_refreshes = 2), 1- and 2-refresh completions are both on time.
     ++g_misses;
     ++g_misses_total;
     const uint64_t back = phase > kPhaseBackNs ? phase - kPhaseBackNs : 0;
@@ -254,7 +258,8 @@ void PhaseFrame(uint32_t refreshes, uint64_t now) {
     g_floor_next = 0;
     return;
   }
-  if (++g_good >= kGoodFrames) {
+  const uint32_t good_needed = target_refreshes > 1 ? 30u : kGoodFrames;
+  if (++g_good >= good_needed) {
     g_good = 0;
     const uint64_t up = std::min(phase + kPhaseStepNs, g_ceiling);
     if (up > phase) {
@@ -311,7 +316,7 @@ void AtRefresh(uint64_t now, uint64_t period) {
   if (s.anchor && period) {
     g_release_display.Add(Ms(s.anchor, now));
     const double refreshes = double(now - s.anchor) / double(period);
-    PhaseFrame(uint32_t(std::lround(refreshes)), now);
+    PhaseFrame(uint32_t(std::lround(refreshes)), s.target_refreshes, now);
   }
 }
 
@@ -402,17 +407,26 @@ uint64_t NextRelease(uint64_t now, uint64_t previous, uint64_t frame_ns, bool *a
   if (!vsync || !period || now > vsync + kGridStaleNs)
     return 0;
   const uint64_t refreshes = std::max<uint64_t>(1, uint64_t(std::llround(double(frame_ns) / double(period))));
+  g_target_refreshes.store(uint32_t(refreshes), std::memory_order_relaxed);
   const uint64_t frame = refreshes * period;
   // The first refresh plus the phase at or after both now and half a refresh before the frame's time (the previous
   // release was a refresh plus the phase too, or a late one: the grid is found again here).
   // Check lateness against the snapped display target rather than raw `previous + frame`, so tiny vsync jitter or a
   // phase step-up does not prematurely un-anchor an on-time frame, while a genuinely late frame still releases at once.
   const uint64_t phase = g_phase.load(std::memory_order_relaxed);
-  const uint64_t earliest = std::max(now, previous ? previous + frame - period / 2 : now);
-  const int64_t from = int64_t(earliest) - int64_t(vsync + phase);
+  const int64_t grid_base = int64_t(vsync + phase);
+  uint64_t prev_grid = previous;
+  if (previous) {
+    const int64_t diff = int64_t(previous) - grid_base;
+    const int64_t k = diff >= 0 ? (diff + int64_t(period) / 2) / int64_t(period)
+                                : -((-diff + int64_t(period) / 2) / int64_t(period));
+    prev_grid = uint64_t(grid_base + k * int64_t(period));
+  }
+  const uint64_t earliest = std::max(now, prev_grid ? prev_grid + frame - period / 2 : now);
+  const int64_t from = int64_t(earliest) - grid_base;
   const int64_t n = from <= 0 ? -((-from) / int64_t(period)) : (from + int64_t(period) - 1) / int64_t(period);
-  const int64_t at = int64_t(vsync + phase) + n * int64_t(period);
-  if (previous && (at > int64_t(previous + frame + period / 2) || int64_t(now) > at))
+  const int64_t at = grid_base + n * int64_t(period);
+  if (prev_grid && (at > int64_t(prev_grid + frame + period / 2) || int64_t(now) > at))
     return now;
   const uint64_t release = uint64_t(std::max<int64_t>(at, int64_t(now)));
   const uint64_t wait = release - now;
@@ -446,6 +460,7 @@ void NoteRelease(uint64_t at, bool anchored) {
   r.swap = swap;
   r.at = at;
   r.anchor = anchored ? at - std::min(at, g_phase.load(std::memory_order_relaxed)) : 0;
+  r.target_refreshes = g_target_refreshes.load(std::memory_order_relaxed);
 }
 
 void NotePresented(uint64_t swap) {
@@ -462,6 +477,7 @@ void NotePresented(uint64_t swap) {
   s.present_ns = now;
   s.input_ns = input;
   s.anchor = r.swap == swap ? r.anchor : 0;
+  s.target_refreshes = r.swap == swap ? r.target_refreshes : 1;
   if (g_shown_count == kShown) {  // the display has not taken one for 8 presents: drop the oldest
     g_shown_head = (g_shown_head + 1) % kShown;
     --g_shown_count;
