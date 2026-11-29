@@ -399,7 +399,15 @@ def host_shader_tools(devkit, env):
         return
     stage("Building the shader tools")
     msys2_clang = devkit / "msys2/clang64/bin"
-    use_msys2_clang = (msys2_clang / "clang.exe").is_file() and (msys2_clang / "clang++.exe").is_file()
+    # clang64's clang can be installed without the rest of the toolchain (mingw-w64-clang-x86_64-toolchain):
+    # then it compiles but cannot link (lld: unable to find library -lkernel32, -lc++, -lmingw32 ...), so the
+    # import libraries, CRT and libc++ must be there too; without them the LLVM clang below builds the tools.
+    msys2_clang_files = ("bin/clang.exe", "bin/clang++.exe", "lib/libkernel32.a", "lib/libmingw32.a",
+                         "lib/libmsvcrt.a", "lib/libc++.a", "lib/libunwind.a")
+    use_msys2_clang = all((msys2_clang.parent / file).is_file() for file in msys2_clang_files)
+    if not use_msys2_clang and (msys2_clang / "clang++.exe").is_file():
+        print("MSYS2's clang64 toolchain is incomplete (install mingw-w64-clang-x86_64-toolchain); "
+              "building the shader tools with LLVM clang instead.", flush=True)
     if use_msys2_clang:
         compile_env = dict(env, PATH=os.pathsep.join((str(msys2_clang), env["PATH"])))
         c_compiler = (msys2_clang / "clang.exe").as_posix()
