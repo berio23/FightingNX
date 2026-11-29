@@ -9,7 +9,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from installer_build import ROOT, OUT, SD_ROOT, SHADERS, validate_game
+from installer_build import ROOT, OUT, SD_ROOT, validate_game
 
 
 class Installer(ttk.Frame):
@@ -39,17 +39,15 @@ class Installer(ttk.Frame):
 
         actions = ttk.Frame(self)
         actions.grid(row=4, sticky="ew", pady=(11, 0))
-        self.capture_button = ttk.Button(actions, text="Capture shaders",
-                                         command=lambda: self.start("capture"))
-        self.capture_button.pack(side="left")
-        self.build_button = ttk.Button(actions, text="Build Switch folder", style="Primary.TButton",
+        self.build_button = ttk.Button(actions, text="Build", style="Primary.TButton",
                                        command=lambda: self.start("build"))
-        self.build_button.pack(side="left", padx=8)
+        self.build_button.pack(side="left")
         self.open_button = ttk.Button(actions, text="Open SD card folder",
-                                      command=lambda: os.startfile(SD_ROOT))
+                                      command=lambda: os.startfile(SD_ROOT / "switch"))
         self.open_button.pack(side="right")
 
-        ttk.Label(self, text="Capture on Windows first. Open the menus and modes you plan to play.",
+        ttk.Label(self, text="The first build takes 30-60 minutes; later ones reuse what is done. When it finishes, "
+                             "copy the SD card folder's contents to the root of your SD card.",
                   style="Subtitle.TLabel", wraplength=610).grid(row=5, sticky="w", pady=(9, 16))
         status = ttk.Frame(self)
         status.grid(row=6, sticky="ew", pady=(0, 7))
@@ -91,9 +89,7 @@ class Installer(ttk.Frame):
         ready = not self.busy and bool(self.game.get().strip()) and bool(self.devkit.get().strip())
         for field in self.fields:
             field.configure(state="disabled" if self.busy else "normal")
-        shaders = any(SHADERS.glob("vs_*.bin")) and any(SHADERS.glob("ps_*.bin"))
-        self.capture_button.configure(state="normal" if ready else "disabled")
-        self.build_button.configure(state="normal" if ready and shaders else "disabled")
+        self.build_button.configure(state="normal" if ready else "disabled")
         staged = (SD_ROOT / "switch/fnc-nx/fnc-nx.nro").is_file()
         self.open_button.configure(state="normal" if staged and not self.busy else "disabled")
 
@@ -149,7 +145,10 @@ class Installer(ttk.Frame):
                     self.busy = False
                     self.progress.stop()
                     if value:
-                        self.status.set("Build stopped. See the log for details.")
+                        self.status.set(f"Build stopped. The log above says why (also in {OUT / 'installer.log'}).")
+                    else:
+                        self.status.set("Done! Click 'Open SD card folder' and copy its 'switch' folder to the root "
+                                        "of your SD card.")
                     self.refresh_buttons()
         except Empty:
             pass
@@ -157,8 +156,8 @@ class Installer(ttk.Frame):
 
     def close(self):
         if self.busy:
-            messagebox.showinfo("Build in progress", "Close the game window after capture and let the build finish.",
-                                parent=self.window)
+            messagebox.showinfo("Build in progress", "The build is still running. Closing now would stop it; "
+                                "you can run it again later and it continues where it stopped.", parent=self.window)
         else:
             self.window.destroy()
 

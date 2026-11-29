@@ -1,13 +1,9 @@
 @echo off
-where pyw.exe >nul 2>nul
-if not errorlevel 1 (
-    start "" pyw.exe -3 "%~dp0tools\win\installer.py"
-    exit /b
+rem FightingNX: installs the build tools that are missing, then opens the installer window.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\win\bootstrap.ps1"
+if errorlevel 1 (
+    echo.
+    echo Setup stopped. Read the message above, fix it, then run this file again.
+    pause
+    exit /b 1
 )
-where pythonw.exe >nul 2>nul
-if not errorlevel 1 (
-    start "" pythonw.exe "%~dp0tools\win\installer.py"
-    exit /b
-)
-echo Install Python 3.10 or newer with Tcl/Tk, then run this launcher again.
-pause

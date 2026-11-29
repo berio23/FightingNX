@@ -19,7 +19,31 @@ OUT = ROOT / "out" / "installer"
 PC = OUT / "capture"
 SHADERS = OUT / "shaders"
 SD_ROOT = OUT / "sdcard"
-JOBS = str(min(8, os.cpu_count() or 4))
+def _total_ram_gb():
+    """The PC's physical memory in GB (Windows GlobalMemoryStatusEx; 16 if it cannot be read)."""
+    try:
+        import ctypes
+
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        status = MemoryStatus()
+        status.dwLength = ctypes.sizeof(MemoryStatus)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullTotalPhys / 2**30
+    except (AttributeError, OSError):
+        pass
+    return 16.0
+
+
+# The recompiled game's files are huge: a compile job can take ~3 GB and an LTO partition ~4 GB, so the parallelism
+# follows the PC's memory as well as its cores (8 + 8 jobs ran a 16 GB PC out of memory, 2026-11-29).
+_RAM_GB = _total_ram_gb()
+JOBS = str(max(1, min(8, os.cpu_count() or 4, int(_RAM_GB // 3))))
+LTO_JOBS = str(max(1, min(8, os.cpu_count() or 4, int(_RAM_GB // 4))))
 DXC = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2407/dxc_2024_07_31.zip"
 DXC_SHA256 = "e2627f004f0f9424d8c71ea1314d04f38c5a5096884ae9217f1f18bd320267b5"
 SPIRV_CROSS = "57e4efcc84112abcd426dc5ec248b5339bee04f2"
@@ -195,16 +219,14 @@ def prepare(game, env):
           f"-DRENUT_SHADER_CAPTURE_DIR={SHADERS.as_posix()}", env=env)
 
 
-def capture(game, env):
-    prepare(game, env)
-    stage("Building the Windows shader capture")
-    compile_target(PC, "sa2", env=env)
-    stage("Capturing shaders. Play the scenes you want, then close the game window.")
-    run(PC / "sa2.exe", "--sa2_renderer=renut", "--renut_gpu_backend=d3d12",
-        "--audio_mute=false", "--window_start_minimized=false", "--fnc_frame_rate=30",
-        f"--game_data_root={game}", f"--renut_shader_capture_dir={SHADERS}",
-        f"--user_data_root={OUT / 'capture-save'}", f"--cache_root={OUT / 'capture-cache'}",
-        cwd=PC, env=env)
+def extract_shaders(game, env):
+    """Every shader container from the game's own archives (tools/fnc_extract_shaders.py): no capture run."""
+    stage("Extracting the shaders from your game files")
+    clang = shutil.which("clang", path=env["PATH"])
+    script("fnc_extract_shaders.py", "--game", game, "--out", SHADERS, *(("--clang", clang) if clang else ()),
+           env=env)
+    if not any(SHADERS.glob("vs_*.bin")) or not any(SHADERS.glob("ps_*.bin")):
+        raise ValueError("No shaders were found in the game files. Check that databigs/xenon/shaders.big exists.")
 
 
 def _clear_stale_cmake_cache(build_dir, cxx_compiler):
@@ -455,7 +477,7 @@ def package(game, nro):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("capture", "build"))
+    parser.add_argument("action", choices=("build",))
     parser.add_argument("--game", required=True, type=Path)
     parser.add_argument("--devkitpro", required=True, type=Path)
     args = parser.parse_args()
@@ -464,22 +486,18 @@ def main():
     game, devkit = args.game.resolve(), args.devkitpro.resolve()
     try:
         validate_game(game)
+        stage("Checking your build tools")
         env = build_environment(devkit)
-        if args.action == "capture":
-            capture(game, env)
-            stage(f"Captured {sum(1 for _ in SHADERS.glob('*.bin'))} shaders")
-        else:
-            if not any(SHADERS.glob("vs_*.bin")) or not any(SHADERS.glob("ps_*.bin")):
-                raise ValueError("Capture shaders in the Windows game first.")
-            prepare(game, env)
-            shader_package(devkit, env)
-            stage("Building the Switch app")
-            run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                ROOT / "tools/win/build_switch.ps1", "-BuildDir", OUT / "switch",
-                "-NoNvk", "-Jobs", JOBS, "-LtoJobs", JOBS, env=env)
-            stage("Preparing the SD card folder")
-            package(game, OUT / "switch/sa2.nro")
-            stage("Switch folder ready")
+        prepare(game, env)
+        extract_shaders(game, env)
+        shader_package(devkit, env)
+        stage("Building the Switch app")
+        run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            ROOT / "tools/win/build_switch.ps1", "-BuildDir", OUT / "switch",
+            "-NoNvk", "-Jobs", JOBS, "-LtoJobs", LTO_JOBS, env=env)
+        stage("Preparing the SD card folder")
+        package(game, OUT / "switch/sa2.nro")
+        stage("Switch folder ready")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"\n{error}\n")
 
