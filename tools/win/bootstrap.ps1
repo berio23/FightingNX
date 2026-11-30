@@ -118,6 +118,12 @@ New-Item -ItemType Directory -Force $tc | Out-Null
 
 $dirs = @{}
 $packDir = $null
+# Until the tools pack's release is published (its SHA-256 pinned above), setup builds the tools from source.
+if (-not $FromSource -and -not $pack.sha -and -not $env:FIGHTINGNX_TOOLS_PACK -and
+    -not (Test-Path (Join-Path $tc "FightingNX-tools-$($pack.version)\.complete"))) {
+    Write-Host "  The tools pack is not published yet: the Windows tools are set up and built from source instead."
+    $FromSource = $true
+}
 if ($FromSource) {
     Step "Build tools (LLVM 20.1.8, CMake, Ninja, Git, xwin)"
     foreach ($name in 'llvm', 'cmake', 'ninja', 'git', 'xwin') {
