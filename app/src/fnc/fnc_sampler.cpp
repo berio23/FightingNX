@@ -60,6 +60,10 @@ uint32_t GuestOf(uintptr_t rip) {
   return std::prev(it)->guest;
 }
 
+}  // namespace
+// fnc-nx (2026-12-01, unlock research): the game function a host code address belongs to (0 if none).
+uint32_t GuestFunctionOf(uintptr_t host) { return GuestOf(host); }
+namespace {
 std::string ModuleOfUncached(uintptr_t addr);
 std::string ModuleOf(uintptr_t addr) {
   static std::unordered_map<uintptr_t, std::string> cache;

@@ -30,6 +30,7 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/sa2_line_compare.h"
 #include "renut_engine/gpu/sa2_setter_marks.h"
+#include "renut_engine/gpu/fnc_late_constants.h"
 #if defined(SA2_D3D_CENSUS_BUILD)
 #include "me/sa2_d3d_api.h"  // sa2-nx (2026-10-28): the setter census (census builds only)
 #endif
@@ -183,6 +184,12 @@ struct DrawCapture {
   u32 dest_texture_va = 0, dest_level = 0, dest_slice = 0;
   i32 dest_x = 0, dest_y = 0;
   d3d::TextureFetchConstant dest_format{};
+#if RENUT_GAME_FNC
+  // fnc-nx (2026-11-30): the late-filled constant loads this draw applies, taken after the game's Swap number
+  // late_swaps + 1 (fnc_late_constants.h). Set by QueueDraw, consumed and cleared by the render thread.
+  std::vector<renut::gpu::fnc_late::LateLoad> late;
+  uint64_t late_swaps = 0;
+#endif
 };
 
 // banjo-nx (banjo_renut_capture_pool): a draw's capture comes from a pool and goes back to it once the render thread
@@ -670,6 +677,14 @@ void QueueCapture(DrawCapture *capture) {
     if (!capture->indices.empty())
       call.up_indices = capture->indices.data();
     const u8 *device = DeviceForDraw(*capture);
+#if RENUT_GAME_FNC
+    if (!capture->late.empty()) {
+      // fnc-nx: the device bytes are this thread's own (the chain's device or the capture's copy).
+      renut::gpu::fnc_late::Apply(capture->late, capture->late_swaps, const_cast<u8 *>(device), &g_chain_vs_dirty,
+                                  &g_chain_ps_dirty);
+      capture->late.clear();
+    }
+#endif
     if (capture->snapshot != SnapshotKind::Whole && ChainConstantsOn()) {
       // sa2-nx (sa2_renut_snapshot_deltas_constants): every constant is the rebuilt device's (no running device).
       const ReplayConstants chain{nullptr, ~uint64_t(0), ~uint64_t(0), &g_chain_vs_dirty, &g_chain_ps_dirty,
@@ -1026,6 +1041,9 @@ void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_
   DrawCapture *capture = DeltasOn() ? CaptureDelta(device_va, call) : Capture(device_va, call);
   if (!capture)
     return;
+#if RENUT_GAME_FNC
+  renut::gpu::fnc_late::TakeForDraw(capture->late, capture->late_swaps);  // fnc-nx (2026-11-30)
+#endif
   if (call.up_vertices)
     capture->vertices.assign(call.up_vertices, call.up_vertices + up_vertex_bytes);
   if (call.up_indices)

@@ -549,22 +549,30 @@ float4 tfetch3DLevel(uint resourceDescriptorIndex, uint samplerDescriptorIndex, 
 }
 
 // Fetches with denormalized coordinates (texCoordDenorm) address texels; sample with UVs instead.
+// fnc-nx (2026-11-30, the fights' crowd): a texel coordinate on a texel's edge (an integer, as unnormalized fetches
+// usually pass) lands in that texel on the Xenos, whose sampler converts it to fixed point exactly. Divided by a size
+// that is not a power of two (FNC's crowd skinning texture is 147 wide) it can fall a hair short of the edge, and a
+// point-sampled fetch then takes the texel before: the crowd read the wrong rows of its pose matrices and every
+// spectator collapsed into a moving line. Xenia's translators add the same 1.5/1024-texel epsilon (kRoundingOffset,
+// spirv_translator_fetch.cpp) for this.
+#define TEXEL_ROUNDING_OFFSET (1.5 / 1024.0)
+
 float2 texelToUV1D(uint resourceDescriptorIndex, float texCoord)
 {
     // 1D textures are uploaded as 2D with a height of 1.
-    return float2(texCoord / getTexture2DSize(resourceDescriptorIndex).x, 0.5);
+    return float2((texCoord + TEXEL_ROUNDING_OFFSET) / getTexture2DSize(resourceDescriptorIndex).x, 0.5);
 }
 
 float2 texelToUV2D(uint resourceDescriptorIndex, float2 texCoord)
 {
-    return texCoord / getTexture2DSize(resourceDescriptorIndex);
+    return (texCoord + TEXEL_ROUNDING_OFFSET) / getTexture2DSize(resourceDescriptorIndex);
 }
 
 float3 texelToUV3D(uint resourceDescriptorIndex, float3 texCoord)
 {
     if (isStackedTexture(resourceDescriptorIndex))
-        return texCoord / float3(getStackedTextureDimensions(resourceDescriptorIndex));
-    return texCoord / getTexture3DSize(resourceDescriptorIndex);
+        return (texCoord + TEXEL_ROUNDING_OFFSET) / float3(getStackedTextureDimensions(resourceDescriptorIndex));
+    return (texCoord + TEXEL_ROUNDING_OFFSET) / getTexture3DSize(resourceDescriptorIndex);
 }
 
 // getCompTexLOD: the LOD the hardware would select for a fetch at this coordinate (result in .x).

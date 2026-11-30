@@ -9,6 +9,12 @@
 #include <cstring>
 
 #include <rex/cvar.h>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_set>
+
+#include "fnc/fnc_mod_menu.h"
 #include <rex/logging.h>
 #include <rex/ppc.h>
 
@@ -21,12 +27,21 @@ REXCVAR_DEFINE_BOOL(fnc_ram_1600, true, "Game",
                     "Handheld Switch, with fnc_gpu_boost: prefer Nintendo's official GPU 460.8 + memory 1600 MHz profile "
                     "(0x92220007; more memory bandwidth, a little more power) over the memory-unchanged one")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fnc-nx (2026-11-30): overclock from inside the game (sdk/src/ui/switch_apm.cpp, RexSwitchClockBoost); the
+// installer asks, the mod menu switches it live.
+REXCVAR_DEFINE_BOOL(fnc_overclock, false, "Game",
+                    "Switch: CPU 1785, GPU 768 and memory 1600 MHz while the game runs (no sys-clk needed); the "
+                    "system's clocks come back when it is off or the game closes");
 REXCVAR_DEFINE_DOUBLE(fnc_frame_rate, 60.0, "Game",
                       "Frame rate cap. The retail game runs at 30. Set 30 to restore it.");
 REXCVAR_DEFINE_DOUBLE(fnc_simulation_rate, 60.0, "Game",
                       "Fight simulation ticks per second. The retail rate is 60.")
     .range(30.0, 60.0)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fnc-nx (2026-12-01, mod menu): runtime settings the menu changes (fnc_mod_menu.cpp) and FNCReborn.toml keeps.
+REXCVAR_DEFINE_BOOL(fnc_crowd, true, "Game", "Draw the arena crowd (the mod menu's Crowd line)");
+REXCVAR_DEFINE_BOOL(fnc_unlock_all, false, "Game",
+                    "Every boxer and arena available, without writing the save (the mod menu's Unlock all line)");
 
 // ---------------------------------------------------------------------------
 // 60 FPS.
@@ -53,6 +68,19 @@ extern "C" void sub_822A9570(PPCContext& __restrict ctx, uint8_t* base) {
 // fnc-nx (2026-11-29): the fixed-rate timers' updates per second, by mode, every 10 s ([FNC timing] ticks). sub_827C6180
 // updates one timer (r3): mode (+56) 0 is the fixed simulation timer, which advances exactly one period (+72) a call
 // and drops any time past one period, so its updates a second are the fight's simulation ticks a second (60 retail).
+// fnc-nx (2026-12-01, mod menu): the frame timer (mode 1, built once by sub_822A9570) and the rate it runs at.
+static std::atomic<uint32_t> g_fnc_frame_timer{0};
+static std::atomic<double> g_fnc_frame_timer_rate{0.0};
+
+static void FncWriteBe32(uint8_t* base, uint32_t va, uint32_t v) {
+  v = __builtin_bswap32(v);
+  std::memcpy(base + va, &v, 4);
+}
+static void FncWriteBe64(uint8_t* base, uint32_t va, uint64_t v) {
+  v = __builtin_bswap64(v);
+  std::memcpy(base + va, &v, 8);
+}
+
 extern "C" void __imp__sub_827C6180(PPCContext& __restrict ctx, uint8_t* base);
 extern "C" void sub_827C6180(PPCContext& __restrict ctx, uint8_t* base) {
   static std::atomic<uint32_t> s_calls[4];
@@ -72,6 +100,29 @@ extern "C" void sub_827C6180(PPCContext& __restrict ctx, uint8_t* base) {
                 "{:.1f}/s, mode 3+ {:.1f}/s",
                 secs, s_calls[0].exchange(0) / secs, s_calls[1].exchange(0) / secs, s_calls[2].exchange(0) / secs,
                 s_calls[3].exchange(0) / secs);
+  }
+  // Mod menu: the fight simulation waits on its own thread while the menu is open (the frame timer keeps running,
+  // so the game keeps drawing the frozen scene). The update drops time past one period, so it resumes without a
+  // burst of catch-up ticks.
+  if (mode == 0) {
+    // FGGameSim is the game's controller reader: while it waits it reads the pad itself, so the menu still gets its
+    // buttons (fnc_menu::PumpInput -> the input system's state filter).
+    while (fnc_menu::IsOpen()) {
+      fnc_menu::PumpInput();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  } else if (mode == 1 && ctx.r3.u32 == g_fnc_frame_timer.load(std::memory_order_acquire)) {
+    const double want = REXCVAR_GET(fnc_frame_rate) >= 45.0 ? 60.0 : 30.0;
+    const double have = g_fnc_frame_timer_rate.load(std::memory_order_relaxed);
+    if (have != 0.0 && want != have) {
+      const float f = float(want);
+      uint32_t bits;
+      std::memcpy(&bits, &f, 4);
+      FncWriteBe32(base, ctx.r3.u32 + 64, bits);
+      FncWriteBe64(base, ctx.r3.u32 + 72, uint64_t(1e9 / want + 0.5));
+      REXLOG_INFO("[mod menu] frame timer {:.0f} Hz -> {:.0f} Hz", have, want);
+      g_fnc_frame_timer_rate.store(want, std::memory_order_relaxed);
+    }
   }
   __imp__sub_827C6180(ctx, base);
 }
@@ -95,5 +146,126 @@ extern "C" void sub_827C6380(PPCContext& __restrict ctx, uint8_t* base) {
       ctx.f1.f64 = rate;
     }
   }
+  const bool frame_timer = g_fnc_in_30hz_timer;
+  const uint32_t timer = ctx.r3.u32;
+  const double built_rate = ctx.f1.f64;
   __imp__sub_827C6380(ctx, base);
+  if (frame_timer) {
+    g_fnc_frame_timer.store(timer, std::memory_order_release);
+    g_fnc_frame_timer_rate.store(built_rate, std::memory_order_relaxed);
+  }
+}
+
+REXCVAR_DECLARE(bool, fnc_unlock_all);  // the hooks below (boxer lock check, arena list)
+
+// fnc-nx (2026-12-01, unlock research, docs/fnc/unlock-all.md): the database query builder. With fnc_diag_db_fields
+// every query part is logged (up to 3000 lines): sub_82E7DA60 a query on a table (r5 = its name), sub_82E7A0D0 a
+// column by name (r4), sub_82E7A818 "column = value" (r4 = the value).
+REXCVAR_DEFINE_BOOL(fnc_diag_db_fields, false, "Banjo/Diagnostics",
+                    "Log the game's database queries: tables, columns and compared values");
+extern "C" void __imp__sub_82E7A0D0(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void __imp__sub_82E7A818(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void __imp__sub_82E7DA60(PPCContext& __restrict ctx, uint8_t* base);
+namespace {
+bool FncDbTraceOn() {
+  static const bool on = REXCVAR_GET(fnc_diag_db_fields);
+  return on;
+}
+std::string FncGuestString(uint8_t* base, uint32_t va) {
+  if (va < 0x40000000u)
+    return "?";
+  const char* p = reinterpret_cast<const char*>(base + va);
+  return std::string(p, strnlen(p, 48));
+}
+thread_local std::string fnc_db_table;  // the table of this thread's latest query
+void FncDbLog(const std::string& line) {
+  // The boot load of every boxer record runs thousands of queries: only those 30 s after the first are logged.
+  static const auto start = std::chrono::steady_clock::now();
+  if (std::chrono::steady_clock::now() - start < std::chrono::seconds(30))
+    return;
+  static std::atomic<uint32_t> lines{0};
+  if (lines.fetch_add(1, std::memory_order_relaxed) < 3000)
+    REXLOG_INFO("[db] {}", line);
+}
+}  // namespace
+extern "C" void sub_82E7DA60(PPCContext& __restrict ctx, uint8_t* base) {
+  if (FncDbTraceOn()) {
+    fnc_db_table = FncGuestString(base, ctx.r5.u32);
+    FncDbLog("query on " + fnc_db_table);
+  }
+  __imp__sub_82E7DA60(ctx, base);
+}
+#ifdef _WIN32
+namespace fnc_prof {
+uint32_t GuestFunctionOf(uintptr_t host);  // fnc_sampler.cpp
+}
+#endif
+// fnc-nx (2026-12-01, mod menu "Unlock all", arenas): sub_82D992E8(list, mode) builds the arena list from the venues
+// table (pointer block 0x82F8F1E8: venues, ID, Unlocked, IsDLC, IsTraining, DisplayOrder, ...), keeping rows with
+// Unlocked > 0. While it runs with fnc_unlock_all on, the column it names "Unlocked" is swapped for "ID" (always > 0),
+// so every arena row is listed. The database is not changed.
+namespace {
+thread_local bool fnc_in_venue_list = false;
+constexpr uint32_t kVenueUnlockedName = 0x821F8410;  // "Unlocked" (venues block)
+constexpr uint32_t kVenueIdName = 0x821F840C;        // "ID" (venues block)
+}  // namespace
+extern "C" void __imp__sub_82D992E8(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_82D992E8(PPCContext& __restrict ctx, uint8_t* base) {
+  const bool on = REXCVAR_GET(fnc_unlock_all);
+  if (on) {
+    static std::atomic<uint32_t> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) < 8)
+      REXLOG_INFO("[mod menu] unlock all: arena list (mode {}) lists every arena", int32_t(ctx.r4.u32));
+  }
+  fnc_in_venue_list = on;
+  __imp__sub_82D992E8(ctx, base);
+  fnc_in_venue_list = false;
+}
+extern "C" void sub_82E7A0D0(PPCContext& __restrict ctx, uint8_t* base) {
+  if (fnc_in_venue_list && ctx.r4.u32 == kVenueUnlockedName)
+    ctx.r4.u64 = kVenueIdName;
+  if (FncDbTraceOn()) {
+    const std::string name = FncGuestString(base, ctx.r4.u32);
+    std::string line = "  column " + name;
+#ifdef _WIN32
+    if (name.find("nlock") != std::string::npos || name.find("NLOCK") != std::string::npos || name == "IsDLC") {
+      char caller[24];
+      std::snprintf(caller, sizeof(caller), " from sub_%08X",
+                    fnc_prof::GuestFunctionOf(reinterpret_cast<uintptr_t>(__builtin_return_address(0))));
+      line += caller;
+      // Each lock column's reader once, whenever it first runs (boot, roster, arena list).
+      static std::mutex m;
+      static std::unordered_set<std::string> seen;
+      std::lock_guard<std::mutex> lock(m);
+      if (seen.insert(line + fnc_db_table).second)
+        REXLOG_INFO("[db reader] {} (latest query on {})", line, fnc_db_table);
+    }
+#endif
+    FncDbLog(line);
+  }
+  __imp__sub_82E7A0D0(ctx, base);
+}
+extern "C" void sub_82E7A818(PPCContext& __restrict ctx, uint8_t* base) {
+  if (FncDbTraceOn())
+    FncDbLog("    = " + std::to_string(int32_t(ctx.r4.u32)));
+  __imp__sub_82E7A818(ctx, base);
+}
+
+// fnc-nx (2026-12-01, mod menu "Unlock all", boxers): traced on the PC while the Fight Now roster opens
+// (fnc_diag_db_fields, docs/fnc/unlock-all.md). sub_82D9B338(id) is the game's boxer lock check: it reads the boxer
+// table's Unlocked column (sub_82D959B8, -1 when the boxer has no row) and the career achievement unlock
+// (sub_82D5F2A8), and answers 1 unlocked, 0 locked, -1 not present (e.g. DLC whose content is not installed).
+// With fnc_unlock_all on, 0 becomes 1; -1 stays, so boxers without data do not appear (answering them unlocked
+// listed them with a stand-in model). The database itself is not changed.
+extern "C" void __imp__sub_82D9B338(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_82D9B338(PPCContext& __restrict ctx, uint8_t* base) {
+  const uint32_t id = ctx.r3.u32;
+  __imp__sub_82D9B338(ctx, base);
+  if (!REXCVAR_GET(fnc_unlock_all) || ctx.r3.u32 != 0)
+    return;
+  static std::atomic<uint32_t> n{0};
+  const uint32_t k = n.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (k <= 40 || k % 500 == 0)
+    REXLOG_INFO("[mod menu] unlock all: boxer {} was locked, answered unlocked ({} answers)", id, k);
+  ctx.r3.u64 = 1;
 }

@@ -45,6 +45,14 @@ void RexSwitchApmApply(void);
  */
 void RexSwitchApmWatch(void);
 
+/*
+ * fnc-nx (2026-11-30): overclock without sys-clk. 1 = keep CPU 1785, GPU 768 and memory 1600 MHz (Nintendo's
+ * boost-mode CPU, docked GPU and its memory clocks) while the game runs: a thread checks the real clocks twice a
+ * second and raises any that the system lowered. 0 = stop and hand the clocks back to the system's profile.
+ * Can be called at any time (the mod menu). Does nothing off the Switch.
+ */
+void RexSwitchClockBoost(int on);
+
 #ifdef __cplusplus
 }
 #endif

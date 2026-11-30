@@ -103,7 +103,14 @@ def main():
             run('git', 'remote', 'add', 'origin', UPSTREAM, cwd=work)
             run('git', 'fetch', '-q', '--depth', '1', 'origin', COMMIT, cwd=work)
             run('git', 'checkout', '-q', 'FETCH_HEAD', cwd=work)
-            run('git', 'submodule', 'update', '--init', '--recursive', cwd=work)
+            # Only the files are copied, so the submodules come without their history (FFmpeg, SDL, ... in full
+            # are several hundred MB; a slow connection took hours). A server that refuses a shallow fetch of the
+            # pinned commit gets the full clone instead.
+            try:
+                run('git', 'submodule', 'update', '--init', '--recursive', '--depth', '1', '--jobs', '8', cwd=work)
+            except subprocess.CalledProcessError:
+                print('Shallow submodule fetch failed; fetching the full submodules instead.')
+                run('git', 'submodule', 'update', '--init', '--recursive', '--jobs', '8', cwd=work)
             copied, kept = copy_missing(os.path.join(work, 'thirdparty'), target)
         finally:
             if sys.version_info >= (3, 12):

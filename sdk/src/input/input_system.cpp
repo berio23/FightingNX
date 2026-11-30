@@ -424,6 +424,18 @@ std::atomic<ReadHook> g_read_hook{nullptr};
 
 void SetReadHook(ReadHook hook) { g_read_hook.store(hook, std::memory_order_release); }
 
+// fnc-nx (2026-12-01): rex/input/read_hook.h StateFilter, applied to every state GetState hands out.
+namespace {
+std::atomic<StateFilter> g_state_filter{nullptr};
+X_RESULT Filtered(uint32_t user_index, X_INPUT_STATE* out_state) {
+  if (out_state)
+    if (const StateFilter f = g_state_filter.load(std::memory_order_acquire)) f(user_index, out_state);
+  return X_ERROR_SUCCESS;
+}
+}  // namespace
+
+void SetStateFilter(StateFilter filter) { g_state_filter.store(filter, std::memory_order_release); }
+
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
   if (const ReadHook hook = g_read_hook.load(std::memory_order_acquire))
@@ -449,7 +461,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
       out_state->gamepad.thumb_rx = s.rx;
       out_state->gamepad.thumb_ry = s.ry;
     }
-    return X_ERROR_SUCCESS;
+    return Filtered(user_index, out_state);
   }
   if (!assignment_) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
@@ -487,7 +499,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
         *out_state = {};
         out_state->packet_number = g.packet[user_index];
       }
-      return X_ERROR_SUCCESS;
+      return Filtered(user_index, out_state);
     }
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
@@ -495,7 +507,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   if (out_state) {
     *out_state = merged;
   }
-  return X_ERROR_SUCCESS;
+  return Filtered(user_index, out_state);
 }
 
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {

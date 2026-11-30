@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "fnc/fnc_mod_menu.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -46,11 +47,13 @@
 
 REXCVAR_DECLARE(bool, fnc_gpu_boost);  // fnc/fnc_hooks.cpp
 REXCVAR_DECLARE(bool, fnc_ram_1600);
+REXCVAR_DECLARE(bool, fnc_overclock);
 #if REX_PLATFORM_SWITCH
 extern "C" {
 void RexSwitchApmRequestGpuMhz(int mhz);  // sdk/src/ui/switch_apm.cpp (Switch build only)
 void RexSwitchApmPreferRam1600(int prefer);
 void RexSwitchApmApply(void);
+void RexSwitchClockBoost(int on);
 }
 #endif
 
@@ -61,6 +64,9 @@ namespace rex::ui {
 class ImGuiDrawer;
 class Window;
 }  // namespace rex::ui
+namespace fnc_settings {
+void LoadSavedSettings();  // fnc/fnc_settings_menu.cpp: FNCReborn.toml (the settings and mod menus' choices)
+}
 namespace fnc_fps {
 void Install(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window);  // fnc/fnc_fps_overlay.cpp
 }
@@ -76,6 +82,7 @@ class FncApp : public rex::ReXApp {
   }
 
   void OnPostInitLogging() override {
+    fnc_settings::LoadSavedSettings();
     if (rex::cvar::GetFlagSource("gpu_plugin") == rex::cvar::Source::kDefault) {
       rex::cvar::SetFlagByName("gpu_plugin", "xenos");
     }
@@ -129,6 +136,8 @@ class FncApp : public rex::ReXApp {
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
     if (window()) window()->SetTitle("fnc-nx (dev bench)");
     fnc_fps::Install(drawer, window());
+    fnc_menu::InstallInputFilter();  // fnc-nx (2026-12-01): mod menu (hold Back 3 s)
+    fnc_menu::InstallDialog(drawer);
   }
 
 #if SA2_RENUT_RENDERER
@@ -144,6 +153,8 @@ class FncApp : public rex::ReXApp {
       RexSwitchApmPreferRam1600(REXCVAR_GET(fnc_ram_1600) ? 1 : 0);  // 0x92220007: memory 1600 (official)
       RexSwitchApmApply();  // logs what it did on stderr (logs/rex/rex_stderr.log)
     }
+    if (REXCVAR_GET(fnc_overclock))
+      RexSwitchClockBoost(1);  // after the apm profile above, so its clocks are the ones raised
 #endif
     if (banjo::renut_gpu::Active()) {
       renut::gpu::ConfigureRuntime(config);

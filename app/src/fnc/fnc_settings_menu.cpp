@@ -291,3 +291,21 @@ extern "C" void sub_82E641A8(PPCContext& __restrict ctx, uint8_t* base) {
   ctx.r3.u64 = kHolderSet;
   sub_82833110(ctx, base);
 }
+
+namespace fnc_settings {
+// fnc-nx (2026-12-01): the mod menu's persistence (fnc_mod_menu.cpp): one `key = value` line in FNCReborn.toml.
+void SaveSetting(const char* key, const std::string& value) {
+  std::lock_guard lock(g_mu);
+  SaveToToml(key, value, false);
+}
+// fnc-nx (2026-12-01): the saved choices back at start (FncApp::OnPostInitLogging, after fnc-nx.toml): the SDK loads
+// only fnc-nx.toml, so without this the menu's choices were written but not read after a restart.
+void LoadSavedSettings() {
+  const std::filesystem::path path = TomlPath();
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec))
+    return;
+  rex::cvar::LoadConfig(path);
+  REXLOG_INFO("[FNC-MENU] saved settings loaded from {}", path.string());
+}
+}  // namespace fnc_settings

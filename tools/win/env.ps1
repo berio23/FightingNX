@@ -10,6 +10,17 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 # This machine's paths (SA2_LLVM, SA2_WINSYSROOT, ...): tools\win\env.local.ps1, git-ignored, optional.
 $localEnv = Join-Path $PSScriptRoot 'env.local.ps1'
 if (Test-Path $localEnv) { . $localEnv }
+# fnc-nx (2026-11-30): with the FightingNX tools pack (FIGHTINGNX_TOOLS, tools/win/tools_pack.py) the installer needs no
+# LLVM or MSVC: the Switch build's compilers come from devkitPro, CMake and Ninja from the pack.
+if ($env:FIGHTINGNX_TOOLS -and -not $env:SA2_LLVM) {
+    if (-not $env:SA2_ENV_LOADED) {
+        $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and $_ -notmatch 'msys2\\usr\\bin' }) -join ';'
+        $env:PATH = "$env:FIGHTINGNX_TOOLS\cmake\bin;$env:FIGHTINGNX_TOOLS\ninja;$env:FIGHTINGNX_TOOLS\bin;$env:PATH"
+        $env:SA2_ENV_LOADED = '1'
+    }
+    $ErrorActionPreference = 'Continue'
+    return
+}
 $llvm = if ($env:SA2_LLVM) { $env:SA2_LLVM } else { Join-Path $root '..\_tools\llvm' }
 $vs = if ($env:SA2_VSDIR) { $env:SA2_VSDIR } else { 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools' }
 $cm = if ($env:SA2_CMAKE_DIR) { $env:SA2_CMAKE_DIR } else { Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake' }

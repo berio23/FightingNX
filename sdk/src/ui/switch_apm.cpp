@@ -364,7 +364,119 @@ extern "C" void RexSwitchApmWatch(void) {
   }
 }
 
+
+/*
+ * fnc-nx (2026-11-30): overclock without sys-clk (RexSwitchClockBoost, switch_apm.h).
+ *
+ * The same thing sys-clk does, from inside the game: clkrst sets a module's clock, and a thread checks the real
+ * clocks every 500 ms and sets them again when the system lowered them (pcv applies an apm configuration's clocks
+ * again on a mode change, on waking, and when anything requests a configuration; measured 2026-11-21: clkrst
+ * changes against the active configuration were accepted and undone within a second). Only clocks below the target
+ * are raised; a higher clock (another tool) is left alone. Off: the active apm configuration is requested again,
+ * which makes pcv apply its own clocks.
+ */
+namespace {
+
+struct BoostModule {
+  PcvModuleId id;
+  const char* name;
+  u32 target_hz;
+};
+constexpr BoostModule kBoost[] = {
+    {PcvModuleId_CpuBus, "CPU", 1785000000u},
+    {PcvModuleId_GPU, "GPU", 768000000u},
+    {PcvModuleId_EMC, "memory", 1600000000u},
+};
+constexpr int kBoostModules = int(sizeof(kBoost) / sizeof(kBoost[0]));
+constexpr u64 kBoostTickNs = 500000000ULL;
+
+std::atomic<int> g_boost_want{0};
+std::atomic<bool> g_boost_thread_started{false};
+Thread g_boost_thread;
+
+void BoostRestoreSystemClocks() {
+  ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+  u32 config = 0;
+  if (R_SUCCEEDED(apmGetPerformanceMode(&mode)) && R_SUCCEEDED(apmGetPerformanceConfiguration(mode, &config))) {
+    const Result rc = apmSetPerformanceConfiguration(mode, config);
+    std::fprintf(stderr, "[overclock] off: the system's configuration 0x%08X requested again (0x%X)\n", config,
+                 unsigned(rc));
+  } else {
+    std::fprintf(stderr, "[overclock] off: could not read the apm configuration; the system restores it on exit\n");
+  }
+}
+
+void BoostThread(void*) {
+  ClkrstSession ses[kBoostModules]{};
+  bool open[kBoostModules]{};
+  bool clkrst = false;
+  bool was_on = false;
+  int raises[kBoostModules]{};
+  int ticks = 0;
+  for (;;) {
+    const bool on = g_boost_want.load(std::memory_order_relaxed) != 0;
+    if (on && !clkrst) {
+      clkrst = R_SUCCEEDED(clkrstInitialize());
+      for (int i = 0; clkrst && i < kBoostModules; ++i)
+        open[i] = R_SUCCEEDED(clkrstOpenSession(&ses[i], kBoost[i].id, 3));
+      if (!clkrst)
+        std::fprintf(stderr, "[overclock] clkrst is not available: the clocks stay as the system sets them\n");
+    }
+    if (on && clkrst) {
+      u32 now[kBoostModules]{};
+      for (int i = 0; i < kBoostModules; ++i) {
+        if (!open[i] || R_FAILED(clkrstGetClockRate(&ses[i], &now[i])))
+          continue;
+        if (now[i] + kMarginHz >= kBoost[i].target_hz)
+          continue;  // at the target or above it
+        const Result rc = clkrstSetClockRate(&ses[i], kBoost[i].target_hz);
+        if (++raises[i] <= 3 || (raises[i] % 100) == 0)
+          std::fprintf(stderr, "[overclock] %s %.1f -> %.1f MHz (%s, %d time(s))\n", kBoost[i].name,
+                       double(now[i]) / 1e6, double(kBoost[i].target_hz) / 1e6, R_SUCCEEDED(rc) ? "set" : "REFUSED",
+                       raises[i]);
+      }
+      if (!was_on || (ticks % 20) == 0) {  // on, and every 10 s: the real clocks
+        u32 r[kBoostModules]{};
+        for (int i = 0; i < kBoostModules; ++i)
+          if (open[i]) clkrstGetClockRate(&ses[i], &r[i]);
+        std::fprintf(stderr, "[overclock] on: CPU %.1f, GPU %.1f, memory %.1f MHz (raised %d / %d / %d times)\n",
+                     double(r[0]) / 1e6, double(r[1]) / 1e6, double(r[2]) / 1e6, raises[0], raises[1], raises[2]);
+      }
+    }
+    if (!on && was_on) {
+      for (int i = 0; i < kBoostModules; ++i)
+        if (open[i]) {
+          clkrstCloseSession(&ses[i]);
+          open[i] = false;
+        }
+      if (clkrst) clkrstExit();
+      clkrst = false;
+      BoostRestoreSystemClocks();
+    }
+    was_on = on;
+    ++ticks;
+    svcSleepThread(kBoostTickNs);
+  }
+}
+
+}  // namespace
+
+extern "C" void RexSwitchClockBoost(int on) {
+  g_boost_want.store(on ? 1 : 0, std::memory_order_relaxed);
+  std::fprintf(stderr, "[overclock] %s\n", on ? "requested: CPU 1785, GPU 768, memory 1600 MHz" : "off requested");
+  if (on && !g_boost_thread_started.exchange(true)) {
+    // The lowest priority an application thread may take (0x3B; 0x3C and above are refused), any core: it sleeps
+    // nearly all the time.
+    if (R_FAILED(threadCreate(&g_boost_thread, BoostThread, nullptr, nullptr, 0x4000, 0x3B, -2)) ||
+        R_FAILED(threadStart(&g_boost_thread))) {
+      std::fprintf(stderr, "[overclock] could not start the clock thread\n");
+      g_boost_thread_started.store(false);
+    }
+  }
+}
+
 #else   // !REX_PLATFORM_SWITCH
+extern "C" void RexSwitchClockBoost(int) {}
 extern "C" void RexSwitchApmRequestGpuMhz(int) {}
 extern "C" void RexSwitchApmAllowRam1600(int) {}
 extern "C" void RexSwitchApmPreferRam1600(int) {}

@@ -27,6 +27,8 @@
 #include <rex/cvar.h>
 
 REXCVAR_DECLARE(bool, sa2_renut_direct_resolve_mips);  // sa2-nx (2026-10-28): render/draw.cpp
+REXCVAR_DECLARE(bool, banjo_renut_cards_dynamic_skip);   // fnc-nx crowd diagnosis: banjo_renut_tuning.cpp
+REXCVAR_DECLARE(bool, banjo_renut_cards_dynamic_check);  // fnc-nx crowd diagnosis: banjo_renut_tuning.cpp
 
 namespace renut::gpu {
 
@@ -903,11 +905,29 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
     // banjo-nx (2026-10-19, render-thread proposal 1): not uploaded again while the cards prove no page written since
     // the last upload read it (the GPU's copy holds those bytes).
     KnowGuestExtent(fetch, t);
-    if (banjo::renut_gpu::StoreCardsOn() && !banjo::renut_gpu::StoreCardsVerifyOn() &&
+    static const bool dyn_skip = REXCVAR_GET(banjo_renut_cards_dynamic_skip);
+    static const bool dyn_check = REXCVAR_GET(banjo_renut_cards_dynamic_check);
+    static std::unordered_map<u32, uint64_t> dyn_hashes;  // fnc-nx crowd diagnosis: hash at the last upload
+    if (dyn_skip && banjo::renut_gpu::StoreCardsOn() && !banjo::renut_gpu::StoreCardsVerifyOn() &&
         ExtentClean(t, t.read_interval)) {
       banjo::renut_gpu::CountTextureCards(uint64_t(t.sample_sizes[0]) + t.sample_sizes[1], 2);
+      if (dyn_check) {
+        const uint64_t now = ContentHash(fetch, t);
+        auto it = dyn_hashes.find(t.guest_va);
+        if (it != dyn_hashes.end() && it->second != now) {
+          static uint32_t logged = 0;
+          if (logged++ < 48)
+            RGPU_WARN("[cards] dynamic texture {:08X} (physical {:08X}+{:X}, {:08X}+{:X}; fetch {:08X} {:08X} "
+                      "{:08X}) changed since its upload under clean cards: kept stale",
+                      t.guest_va, t.sample_pages[0] << 12, t.sample_sizes[0], t.sample_pages[1] << 12,
+                      t.sample_sizes[1], fetch.dword[0], fetch.dword[1], fetch.dword[2]);
+          it->second = now;
+        }
+      }
     } else {
       t.uploaded = Upload(t, fetch, true);
+      if (dyn_check)
+        dyn_hashes[t.guest_va] = ContentHash(fetch, t);
     }
   } else {
     const uint64_t hash = CheckedHash(fetch, t, false);

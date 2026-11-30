@@ -1,0 +1,75 @@
+# The FightingNX tools pack (tools/win/tools_pack.py): the installer's Windows tools, prebuilt on GitHub's machine so
+# players need no LLVM, Microsoft C++ headers, Git or tool build. No game code: the runner has no game files.
+#
+# Run by hand (Actions -> "Tools pack" -> Run workflow). It builds the pack, scans it for personal information and keeps
+# the zip as the run's artifact. With "publish" ticked it also attaches the zip to the release tools-<version>.
+name: Tools pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Also publish the zip as the release tools-<version>"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/clang%2Bllvm-20.1.8-x86_64-pc-windows-msvc.tar.xz
+      LLVM_SHA256: f229769f11d6a6edc8ada599c0cda964b7dee6ab1a08c6cf9dd7f513e85b107f
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: LLVM 20.1.8 (the compiler the port is developed with)
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 5 -o llvm.tar.xz $env:LLVM_URL
+          if ((Get-FileHash llvm.tar.xz -Algorithm SHA256).Hash -ne $env:LLVM_SHA256.ToUpper()) { throw "LLVM checksum" }
+          New-Item -ItemType Directory C:\llvm | Out-Null
+          tar -xf llvm.tar.xz -C C:\llvm --strip-components=1
+          "SA2_LLVM=C:\llvm" >> $env:GITHUB_ENV
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          "SA2_VSDIR=$vs" >> $env:GITHUB_ENV
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" | Sort-Object FullName | Select-Object -Last 1
+          "FIGHTINGNX_CRT_DIR=$($crt.FullName)" >> $env:GITHUB_ENV
+
+      - name: Build the pack
+        shell: pwsh
+        run: python tools/win/tools_pack.py build --out out/tools-pack
+
+      - name: Scan it for personal information
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem out/tools-pack/FightingNX-tools-*.zip | Select-Object -First 1
+          python tools/win/tools_pack.py scan $zip.FullName
+          Get-Content "$($zip.FullName).sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FightingNX-tools
+          path: |
+            out/tools-pack/FightingNX-tools-*.zip
+            out/tools-pack/FightingNX-tools-*.zip.sha256
+
+      - name: Publish the release
+        if: ${{ inputs.publish }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Get-ChildItem out/tools-pack/FightingNX-tools-*.zip | Select-Object -First 1
+          $version = ($zip.BaseName -replace '^FightingNX-tools-', '')
+          $notes = "Prebuilt Windows tools for the FightingNX installer (no game files or game code). " +
+                   "Built by this workflow from commit $env:GITHUB_SHA. SHA-256: " + (Get-Content "$($zip.FullName).sha256")
+          gh release create "tools-$version" $zip.FullName "$($zip.FullName).sha256" --title "Tools pack $version" --notes $notes

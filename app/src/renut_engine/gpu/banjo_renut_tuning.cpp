@@ -273,6 +273,12 @@ REXCVAR_DEFINE_BOOL(banjo_renut_store_cards, true, "Banjo/Enhancements",
 REXCVAR_DEFINE_BOOL(banjo_renut_store_cards_verify, false, "Banjo/Diagnostics",
                     "PC test of banjo_renut_store_cards: every copy the cards prove is hashed as well, and a copy whose "
                     "bytes changed under clean cards is logged (a writer of guest memory that marks none) and hashed");
+REXCVAR_DEFINE_BOOL(banjo_renut_cards_dynamic_skip, true, "Banjo/Diagnostics",
+                    "fnc-nx crowd diagnosis: with banjo_renut_store_cards, a dynamic texture is not uploaded again "
+                    "while the cards prove its pages unwritten. Off: uploaded every use, as without the cards");
+REXCVAR_DEFINE_BOOL(banjo_renut_cards_dynamic_check, false, "Banjo/Diagnostics",
+                    "fnc-nx crowd diagnosis: each dynamic texture the cards keep from an upload is hashed, and one "
+                    "whose bytes changed since its last upload is logged (a writer that marks no card)");
 REXCVAR_DEFINE_BOOL(banjo_renut_cpu_memos, true, "Banjo/Enhancements",
                     "Renut's renderer (2026-10-19): the render thread's per-draw lookups memoised (render targets, "
                     "texture bindings, vertex streams, memexport checks), each keyed by everything its lookup reads and "

@@ -12,7 +12,9 @@ param(
     [int]$VideoEvery = 1,
     [string]$ExeArgs = "",
     [string]$Exe = "out\pc-renut\sa2.exe",
-    [int]$Tries = 3
+    [int]$Tries = 3,
+    # fnc-nx (2026-12-01): the input script (the default reaches the fight); later presses append to it
+    [string]$Script = "20:START,24:A,32:A,37:A,42:A,47:A,52:A,57:A,62:A"
 )
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $root
@@ -20,7 +22,7 @@ $seed = "out\pc-renut\seed_save"
 if (-not (Test-Path $seed)) { Write-Error "no save in $seed"; exit 1 }
 $user = "out\pc-renut\${Name}_user"
 $cache = "out\pc-renut\${Name}_cache"
-$script = "20:START,24:A,32:A,37:A,42:A,47:A,52:A,57:A,62:A"
+$script = $Script
 $log = $null
 for ($try = 1; $try -le $Tries; $try++) {
     Remove-Item -Recurse -Force $user, $cache -ErrorAction SilentlyContinue

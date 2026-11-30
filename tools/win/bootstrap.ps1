@@ -1,130 +1,274 @@
-# FightingNX installer bootstrap: finds or installs everything the local build needs, then starts the installer window.
-# Run by "Install FightingNX.cmd". Every tool comes from its official source (winget packages, devkitPro's own
-# installer and pacman); nothing of the game is downloaded. Safe to run again: whatever is present is kept.
+# FightingNX installer bootstrap: sets up the exact toolchain the port is built with, then starts the installer window.
+# Run by "Install FightingNX.cmd". Safe to run again: whatever is complete is kept, a half-finished step is redone.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\bootstrap.ps1 [-CheckOnly]
-param([switch]$CheckOnly)
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\win\bootstrap.ps1 [-CheckOnly] [-Game <game folder>]
+#
+#   -CheckOnly   only report what is missing
+#   -Game        build right here in the console instead of opening the window (clean-machine tests)
+#   -FromSource  developers: build the Windows tools from source (LLVM, Microsoft's C++ headers through xwin, Git)
+#                instead of taking them from the FightingNX tools pack
+#
+# By default the Windows tools come prebuilt in the FightingNX tools pack (tools\win\tools_pack.py, a release of this
+# repository; no game code in it): then only Python and devkitPro are set up besides it. FIGHTINGNX_TOOLS_PACK = a
+# local pack zip to use instead of the release (tests).
+#
+# Nothing is installed system-wide and nothing needs administrator rights or winget: every tool is a pinned, checksummed
+# download from its official release page, unpacked into %LOCALAPPDATA%\FightingNX\toolchain (portable LLVM, CMake,
+# Ninja, Git, Python, and Microsoft's C++ headers/libraries through xwin, the same set this port is developed with).
+# devkitPro is set up the way its own installer does it (MSYS2 in C:\devkitPro\msys2, packages through its pacman),
+# without the installer's window. Nothing of the game is downloaded.
+param([switch]$CheckOnly, [string]$Game = '', [switch]$FromSource)
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'  # Windows PowerShell's progress bar makes downloads many times slower
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$devkit = if ($env:DEVKITPRO -and (Test-Path $env:DEVKITPRO)) { $env:DEVKITPRO } else { 'C:\devkitPro' }
-$llvmVersion = '20.1.8'  # the clang this port is verified with
-$switchPackages = 'switch-dev deko3d switch-libexpat switch-libzstd switch-zlib make zstd'
+$tc = Join-Path $env:LOCALAPPDATA 'FightingNX\toolchain'
+# FIGHTINGNX_DOWNLOADS: a shared download folder (the clean-machine tests keep one across runs); files are still checked.
+$downloads = if ($env:FIGHTINGNX_DOWNLOADS) { $env:FIGHTINGNX_DOWNLOADS } else { Join-Path $tc 'downloads' }
+$devkit = if ($env:DEVKITPRO -and (Test-Path $env:DEVKITPRO) -and $env:DEVKITPRO -notmatch '^/') { $env:DEVKITPRO } else { 'C:\devkitPro' }
 $missing = New-Object System.Collections.Generic.List[string]
+
+# ---- pinned tools (official release assets; SHA-256 from the releases) -------------------------------------------
+$tools = @{
+    llvm  = @{ dir = 'llvm-20.1.8'; strip = 1; check = 'bin\clang++.exe'
+               url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/clang%2Bllvm-20.1.8-x86_64-pc-windows-msvc.tar.xz'
+               sha = 'f229769f11d6a6edc8ada599c0cda964b7dee6ab1a08c6cf9dd7f513e85b107f'; mb = 900 }
+    cmake = @{ dir = 'cmake-3.31.6'; strip = 1; check = 'bin\cmake.exe'
+               url = 'https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip'
+               sha = 'd163cd3ab4959b0a53fa8988f2ddbd2e6c501658201e6a154386bad9dbe4f836'; mb = 45 }
+    ninja = @{ dir = 'ninja-1.13.2'; strip = 0; check = 'ninja.exe'
+               url = 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip'
+               sha = '07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65'; mb = 1 }
+    xwin  = @{ dir = 'xwin-0.10.0'; strip = 1; check = 'xwin.exe'
+               url = 'https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-pc-windows-msvc.tar.gz'
+               sha = '96e83665ef5c1406aabd0be603a8d08e67e604f36fda630b6807ee948a614e26'; mb = 5 }
+    git   = @{ dir = 'mingit-2.56.1'; strip = 0; check = 'cmd\git.exe'
+               url = 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/MinGit-2.56.1-64-bit.zip'
+               sha = '4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd'; mb = 40 }
+}
+# The FightingNX tools pack (tools\win\tools_pack.py), a release of this repository built by GitHub Actions.
+$pack = @{ version = '1'; mb = 90
+           url = 'https://github.com/berio23/FightingNX/releases/download/tools-1/FightingNX-tools-1.zip'
+           sha = '' }  # filled in when the release is published
+$python = @{ dir = 'python-3.12.10'; url = 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe'
+             sha = '67b5635e80ea51072b87941312d00ec8927c4db9ba18938f7ad2d27b328b95fb'; mb = 26 }
+$msys2 = @{ url = 'https://github.com/msys2/msys2-installer/releases/download/2026-11-20/msys2-base-x86_64-20261120.sfx.exe'
+            sha = '4f6dadfdb2c9be5fc1938e30b635cb72bb4344c35e8b6fd225bc3250fcab5897'; mb = 43 }
+$xwinCrt = '14.44.17.14'
+$xwinSdk = '10.0.26100'
+# devkitPro's package signing keys (WinterMute, fincs), as in its devkitpro-keyring package's devkitpro-trusted:
+# exported to tools\win\devkitpro-key.asc. Only the first sync needs them; the keyring package then takes over.
+$dkpKeys = 'BC26F752D25B92CE272E0F44F7FD5492264BB9D0 032F4C9D0B8FF3BC84019B7862C7609ADA219C60'
+$switchPackages = 'switch-dev deko3d switch-libexpat switch-libzstd switch-zlib make zstd'
 
 function Say($text) { Write-Host "  $text" }
 function Step($text) { Write-Host ""; Write-Host "== $text" -ForegroundColor Cyan }
+function Fail($text) { throw $text }
 
-function Update-PathFromRegistry {
-    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    $user = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $env:Path = "$machine;$user"
+# Downloads $url to the downloads folder once and checks its SHA-256; a bad or partial file is fetched again.
+function Get-Pinned($url, $sha, $mb) {
+    New-Item -ItemType Directory -Force $downloads | Out-Null
+    $file = Join-Path $downloads ([Uri]::UnescapeDataString(($url -split '/')[-1]))
+    if ((Test-Path $file) -and (Get-FileHash $file -Algorithm SHA256).Hash -eq $sha.ToUpper()) { return $file }
+    for ($try = 1; $try -le 3; $try++) {
+        Say "Downloading $(Split-Path $file -Leaf) (about $mb MB)$(if ($try -gt 1) { ", try $try" })..."
+        Remove-Item "$file.part" -ErrorAction SilentlyContinue
+        & curl.exe -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 -o "$file.part" $url
+        if ($LASTEXITCODE -eq 0 -and (Get-FileHash "$file.part" -Algorithm SHA256).Hash -eq $sha.ToUpper()) {
+            Move-Item -Force "$file.part" $file
+            return $file
+        }
+    }
+    Remove-Item "$file.part" -ErrorAction SilentlyContinue
+    Fail "Could not download $url (check the internet connection, then run this again)."
 }
 
-function Install-Winget($id, [string[]]$extra = @()) {
-    if ($CheckOnly) { $missing.Add($id); return }
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        throw "winget is missing. Install 'App Installer' from the Microsoft Store, then run this again."
-    }
-    Say "Installing $id (Windows may ask for permission)..."
-    & winget install --exact --id $id --silent --accept-package-agreements --accept-source-agreements @extra
-    if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne -1978335189) {  # -1978335189: already installed
-        throw "winget could not install $id (exit code $LASTEXITCODE)."
-    }
-    Update-PathFromRegistry
+# Unpacks a pinned archive into $tc\<dir>; a folder without its .complete marker is unpacked again.
+function Install-Portable($name) {
+    $t = $tools[$name]
+    $dest = Join-Path $tc $t.dir
+    if ((Test-Path (Join-Path $dest '.complete')) -and (Test-Path (Join-Path $dest $t.check))) { return $dest }
+    if ($CheckOnly) { $missing.Add($t.dir); return $null }
+    $archive = Get-Pinned $t.url $t.sha $t.mb
+    Say "Unpacking $($t.dir)..."
+    if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+    New-Item -ItemType Directory -Force $dest | Out-Null
+    $tarArgs = @('-xf', $archive, '-C', $dest)
+    if ($t.strip) { $tarArgs += "--strip-components=$($t.strip)" }
+    & "$env:windir\System32\tar.exe" @tarArgs
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $dest $t.check))) { Fail "Could not unpack $archive." }
+    Set-Content (Join-Path $dest '.complete') $t.url
+    return $dest
 }
 
-function Find-Python {
-    foreach ($candidate in @(@('py', '-3'), @('python'))) {
-        $exe = $candidate[0]
-        if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
-        $out = & $exe @($candidate[1..9] | Where-Object { $_ }) -c "import sys, tkinter; assert sys.version_info >= (3, 10); print(sys.executable)" 2>$null
-        if ($LASTEXITCODE -eq 0 -and $out) { return ($out | Select-Object -Last 1).Trim() }
-    }
-    return $null
+function Test-Python($exe) {
+    if (-not $exe -or -not (Test-Path $exe)) { return $false }
+    & $exe -c "import sys, tkinter; assert sys.version_info >= (3, 10)" 2>$null
+    return $LASTEXITCODE -eq 0
 }
 
-function Find-VsBuildTools {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (-not (Test-Path $vswhere)) { return $null }
-    $path = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    if ($path) { return $path.Trim() }
-    return $null
-}
-
-# Only a clang for Windows' MSVC target builds the port. MSYS2's clang64 (often on PATH next to devkitPro) targets
-# MinGW and does not link with the Visual Studio libraries, so it is skipped.
-function Test-MsvcClang($dir) {
-    $exe = Join-Path $dir 'bin\clang++.exe'
-    if (-not (Test-Path $exe)) { return $false }
-    $target = & $exe -dumpmachine 2>$null
-    return ($LASTEXITCODE -eq 0 -and "$target" -match 'msvc')
-}
-
-function Find-Clang {
-    if ($env:SA2_LLVM -and (Test-MsvcClang $env:SA2_LLVM)) { return $env:SA2_LLVM }
-    $local = Join-Path $root 'tools\win\env.local.ps1'
-    foreach ($dir in @("$env:ProgramFiles\LLVM")) {
-        if (Test-MsvcClang $dir) { return $dir }
-    }
-    foreach ($clang in @(Get-Command clang++.exe -All -ErrorAction SilentlyContinue)) {
-        $dir = Split-Path (Split-Path $clang.Source)
-        if (Test-MsvcClang $dir) { return $dir }
-    }
-    if (Test-Path $local) { return 'env.local.ps1' }
-    return $null
+function Invoke-Msys($command) {
+    & (Join-Path $devkit 'msys2\usr\bin\bash.exe') -lc $command | Out-Host
+    return $LASTEXITCODE
 }
 
 Write-Host "FightingNX setup: checking the tools the build needs." -ForegroundColor White
+if ($FromSource) { Write-Host "  (-FromSource: the Windows tools are built from source)" }
+Write-Host "  Tools folder: $tc"
+New-Item -ItemType Directory -Force $tc | Out-Null
 
-Step "Python 3.10+ with Tk (the installer window)"
-$python = Find-Python
-if (-not $python) { Install-Winget 'Python.Python.3.12'; $python = Find-Python }
-if ($python) { Say "OK: $python" } elseif (-not $CheckOnly) { throw "Python was installed but is not usable yet. Sign out and in, then run this again." }
-
-Step "Git"
-if (Get-Command git -ErrorAction SilentlyContinue) { Say "OK: $((git --version) -join '')" } else { Install-Winget 'Git.Git' }
-
-Step "Visual Studio Build Tools (C++ libraries, Windows SDK, CMake and Ninja)"
-$vs = Find-VsBuildTools
-if ($vs) { Say "OK: $vs" } else {
-    Install-Winget 'Microsoft.VisualStudio.2022.BuildTools' @('--override',
-        '--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended')
-    $vs = Find-VsBuildTools
-}
-
-Step "LLVM clang $llvmVersion"
-$llvm = Find-Clang
-if ($llvm) { Say "OK: $llvm" } else {
-    Install-Winget 'LLVM.LLVM' @('--version', $llvmVersion)
-    $llvm = Find-Clang
-    if (-not $llvm -and -not $CheckOnly) { throw "LLVM was installed but its clang was not found. Run this again." }
-}
-
-Step "devkitPro (the Switch toolchain)"
-if (-not (Test-Path (Join-Path $devkit 'msys2\usr\bin\bash.exe'))) {
-    if ($CheckOnly) { $missing.Add('devkitPro') } else {
-        Say "Downloading devkitPro's official installer..."
-        $release = Invoke-RestMethod 'https://api.github.com/repos/devkitPro/installer/releases/latest' -Headers @{ 'User-Agent' = 'FightingNX-setup' }
-        $asset = $release.assets | Where-Object { $_.name -like '*.exe' } | Select-Object -First 1
-        if (-not $asset) { throw "Could not find devkitPro's installer. Install it from https://devkitpro.org/wiki/Getting_Started" }
-        $exe = Join-Path $env:TEMP $asset.name
-        Invoke-WebRequest $asset.browser_download_url -OutFile $exe -UseBasicParsing
-        Write-Host ""
-        Write-Host "  devkitPro's installer opens now. Keep its default folder (C:\devkitPro) and tick" -ForegroundColor Yellow
-        Write-Host "  'Switch Development'. Setup continues here when it closes." -ForegroundColor Yellow
-        Start-Process $exe -Wait
-        if (-not (Test-Path (Join-Path $devkit 'msys2\usr\bin\bash.exe'))) { throw "devkitPro was not installed in $devkit." }
+$dirs = @{}
+$packDir = $null
+if ($FromSource) {
+    Step "Build tools (LLVM 20.1.8, CMake, Ninja, Git, xwin)"
+    foreach ($name in 'llvm', 'cmake', 'ninja', 'git', 'xwin') {
+        $dirs[$name] = Install-Portable $name
+        if ($dirs[$name]) { Say "OK: $($dirs[$name])" }
+    }
+} else {
+    Step "FightingNX tools pack $($pack.version) (the prebuilt Windows tools; nothing of the game)"
+    $packDir = Join-Path $tc "FightingNX-tools-$($pack.version)"
+    if ((Test-Path (Join-Path $packDir '.complete')) -and (Test-Path (Join-Path $packDir 'manifest.json'))) { Say "OK: $packDir" }
+    elseif ($CheckOnly) { $missing.Add('tools pack') }
+    else {
+        if ($env:FIGHTINGNX_TOOLS_PACK) {
+            $zip = $env:FIGHTINGNX_TOOLS_PACK
+            Say "Using the local pack $zip (SHA-256 $((Get-FileHash $zip -Algorithm SHA256).Hash))"
+        } elseif (-not $pack.sha) {
+            Fail "This copy has no tools pack release pinned yet: run the setup with -FromSource, or set FIGHTINGNX_TOOLS_PACK."
+        } else {
+            $zip = Get-Pinned $pack.url $pack.sha $pack.mb
+        }
+        Say "Unpacking the tools pack..."
+        $unpack = Join-Path $tc 'tools-pack.tmp'
+        if (Test-Path $unpack) { Remove-Item $unpack -Recurse -Force }
+        New-Item -ItemType Directory -Force $unpack | Out-Null
+        # .NET's zip reader, not Windows' tar.exe (tar stops at a file name it cannot read, and is slow on 27,000 files).
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpack)
+        } catch { Fail "Could not unpack the tools pack $zip ($($_.Exception.Message))." }
+        $inner = Join-Path $unpack "FightingNX-tools-$($pack.version)"
+        if (-not (Test-Path (Join-Path $inner 'manifest.json'))) { Fail "The tools pack $zip has no manifest.json." }
+        if (Test-Path $packDir) { Remove-Item $packDir -Recurse -Force }
+        Move-Item $inner $packDir
+        Remove-Item $unpack -Recurse -Force
+        Set-Content (Join-Path $packDir '.complete') $pack.version
+        Say "OK: $packDir"
     }
 }
-if (Test-Path (Join-Path $devkit 'msys2\usr\bin\bash.exe')) {
+
+Step "Python 3.12 with Tk (the installer window)"
+$pyDir = Join-Path $tc $python.dir
+$pythonExe = Join-Path $pyDir 'python.exe'
+if (Test-Python $pythonExe) { Say "OK: $pythonExe" }
+elseif ($CheckOnly) { $missing.Add('python') }
+else {
+    $setup = Get-Pinned $python.url $python.sha $python.mb
+    Say "Installing Python for this user only into $pyDir..."
+    $p = Start-Process $setup -Wait -PassThru -ArgumentList @('/quiet', 'InstallAllUsers=0', "TargetDir=`"$pyDir`"",
+        'Include_tcltk=1', 'Include_launcher=0', 'InstallLauncherAllUsers=0', 'Include_test=0', 'Include_doc=0',
+        'Shortcuts=0', 'AssociateFiles=0', 'PrependPath=0', 'CompileAll=0')
+    if (-not (Test-Python $pythonExe)) { Fail "Python did not install (setup exit code $($p.ExitCode))." }
+    Say "OK: $pythonExe"
+}
+
+if ($FromSource) {
+Step "Microsoft Visual C++ Redistributable 2015-2022 (x64, 14.44 or newer)"
+# xwin.exe and the tools the build makes (rexglue.exe, XenosRecomp.exe) need MSVCP140.dll/VCRUNTIME140.dll; a clean
+# Windows has none (those programs exited at once, with no message). Most PCs have it from games already.
+function Get-VcRuntimeMinor {
+    $key = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio.0\VC\Runtimes\X64' -ErrorAction SilentlyContinue
+    if ($key -and $key.Installed -eq 1 -and $key.Major -eq 14) { return [int]$key.Minor }
+    return -1
+}
+if ((Get-VcRuntimeMinor) -ge 44) { Say "OK: version 14.$(Get-VcRuntimeMinor)" }
+elseif ($CheckOnly) { $missing.Add('Visual C++ Redistributable') }
+else {
+    New-Item -ItemType Directory -Force $downloads | Out-Null
+    $redist = Join-Path $downloads 'vc_redist.x64.exe'
+    $signed = { param($f) $sig = Get-AuthenticodeSignature $f; $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'O=Microsoft Corporation' }
+    if (-not ((Test-Path $redist) -and (& $signed $redist))) {
+        Say "Downloading it from Microsoft (about 25 MB)..."
+        & curl.exe -fsSL --retry 5 --connect-timeout 30 -o $redist 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+        if ($LASTEXITCODE -ne 0 -or -not (& $signed $redist)) { Fail "Could not download a Microsoft-signed Visual C++ Redistributable." }
+    }
+    Say "Installing it (Windows asks for permission once)..."
+    $p = Start-Process $redist -Verb RunAs -Wait -PassThru -ArgumentList '/install', '/quiet', '/norestart'
+    if (@(0, 1638, 3010) -notcontains $p.ExitCode -or (Get-VcRuntimeMinor) -lt 44) {
+        Fail "The Visual C++ Redistributable did not install (exit code $($p.ExitCode))."
+    }
+    Say "OK: version 14.$(Get-VcRuntimeMinor)"
+}
+
+Step "Microsoft C++ headers and libraries (MSVC $xwinCrt, Windows SDK $xwinSdk)"
+$sysroot = Join-Path $tc "winsysroot-$xwinCrt-$xwinSdk"
+if (Test-Path (Join-Path $sysroot '.complete')) { Say "OK: $sysroot" }
+elseif ($CheckOnly) { $missing.Add('winsysroot') }
+else {
+    Say "They come under Microsoft's Visual Studio license: https://visualstudio.microsoft.com/license-terms/"
+    Say "Downloading them from Microsoft through xwin (about 600 MB)..."
+    if (Test-Path $sysroot) { Remove-Item $sysroot -Recurse -Force }
+    $cache = if ($env:FIGHTINGNX_DOWNLOADS) { Join-Path $env:FIGHTINGNX_DOWNLOADS 'xwin-cache' } else { Join-Path $tc 'xwin-cache' }
+    & (Join-Path $dirs.xwin 'xwin.exe') --accept-license --log-level info --http-retry 3 --cache-dir $cache `
+        --crt-version $xwinCrt --sdk-version $xwinSdk splat --use-winsysroot-style --preserve-ms-arch-notation `
+        --disable-symlinks --output $sysroot
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $sysroot 'VC\Tools\MSVC'))) {
+        Fail "xwin could not download the Microsoft C++ headers and libraries (exit code $LASTEXITCODE)."
+    }
+    if (-not $env:FIGHTINGNX_DOWNLOADS) { Remove-Item $cache -Recurse -Force -ErrorAction SilentlyContinue }
+    Set-Content (Join-Path $sysroot '.complete') "$xwinCrt $xwinSdk"
+    Say "OK: $sysroot"
+}
+}  # -FromSource
+
+Step "devkitPro (the Switch toolchain) in $devkit"
+$bash = Join-Path $devkit 'msys2\usr\bin\bash.exe'
+$msysDone = Join-Path $devkit 'msys2\.fightingnx-complete'
+$haveClassic = (Test-Path $bash) -and (Test-Path (Join-Path $devkit 'installed.ini'))  # devkitPro's own installer
+if (-not ($haveClassic -or (Test-Path $msysDone))) {
+    if ($CheckOnly) { $missing.Add('devkitPro') } else {
+        $sfx = Get-Pinned $msys2.url $msys2.sha $msys2.mb
+        Say "Unpacking MSYS2 (devkitPro's base system)..."
+        New-Item -ItemType Directory -Force $devkit | Out-Null
+        foreach ($old in 'msys2', 'msys64') { if (Test-Path (Join-Path $devkit $old)) { Remove-Item (Join-Path $devkit $old) -Recurse -Force } }
+        $p = Start-Process $sfx -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-y', "-o$devkit")
+        if (-not (Test-Path (Join-Path $devkit 'msys64\usr\bin\bash.exe'))) { Fail "Could not unpack MSYS2 (exit code $($p.ExitCode))." }
+        Rename-Item (Join-Path $devkit 'msys64') 'msys2'
+        # As devkitPro's installer does: its folder appears as /opt/devkitpro, so the packages land in C:\devkitPro.
+        if ($env:FIGHTINGNX_DOWNLOADS) {  # tests: pacman keeps its packages in the shared download folder too
+            $pkgCache = Join-Path $env:FIGHTINGNX_DOWNLOADS 'pacman'
+            New-Item -ItemType Directory -Force $pkgCache | Out-Null
+            $unix = '/' + $pkgCache.Substring(0, 1).ToLower() + ($pkgCache.Substring(2) -replace '\\', '/') + '/'
+            $conf = Join-Path $devkit 'msys2\etc\pacman.conf'
+            $text = (Get-Content $conf -Raw) -replace '(?m)^\[options\]\r?$', "[options]`nCacheDir = $unix"
+            [IO.File]::WriteAllText($conf, $text)
+        }
+        $fstab = Join-Path $devkit 'msys2\etc\fstab'
+        Add-Content -Encoding ascii $fstab "$($devkit -replace '\\', '/') /opt/devkitpro ntfs binary,noacl,posix=0,user 0 0"
+        Say "Starting MSYS2 for the first time (sets up its package keys)..."
+        Invoke-Msys 'exit' | Out-Null
+        $key = (Join-Path $root 'tools\win\devkitpro-key.asc') -replace '\\', '/'
+        if ((Invoke-Msys "pacman-key --add '$key' && pacman-key --lsign-key $dkpKeys") -ne 0) { Fail "Could not add devkitPro's package keys." }
+        $conf = Join-Path $devkit 'msys2\etc\pacman.conf'
+        Add-Content -Encoding ascii $conf "`n[dkp-libs]`nServer = https://pkg.devkitpro.org/packages`n`n[dkp-windows]`nServer = https://pkg.devkitpro.org/packages/windows/`$arch/`n"
+        Say "Updating MSYS2 (twice: the first pass may update pacman itself)..."
+        Invoke-Msys 'pacman -Syuu --noconfirm' | Out-Null
+        if ((Invoke-Msys 'pacman -Syuu --noconfirm') -ne 0) { Fail "MSYS2 could not update its packages." }
+        # devkitPro's own keyring package, as its installer has it: future key changes arrive as package updates.
+        if ((Invoke-Msys 'pacman -S --noconfirm --needed devkitpro-keyring && pacman-key --populate devkitpro') -ne 0) {
+            Fail "Could not install devkitPro's keyring package."
+        }
+        Set-Content $msysDone 'msys2 + devkitPro repositories'
+    }
+}
+if (Test-Path $bash) {
     $need = @('devkitA64\bin\aarch64-none-elf-g++.exe', 'libnx\include\deko3d.h', 'portlibs\switch\lib\libexpat.a',
               'portlibs\switch\lib\libzstd.a', 'portlibs\switch\lib\libz.a', 'msys2\usr\bin\make.exe', 'msys2\usr\bin\zstd.exe') |
         Where-Object { -not (Test-Path (Join-Path $devkit $_)) }
     if ($need) {
         if ($CheckOnly) { $missing.Add("devkitPro packages ($switchPackages)") } else {
             Say "Installing the Switch packages with devkitPro's pacman..."
-            & (Join-Path $devkit 'msys2\usr\bin\bash.exe') -lc "pacman -Sy --noconfirm --needed $switchPackages"
-            if ($LASTEXITCODE -ne 0) { throw "pacman could not install the Switch packages." }
+            if ((Invoke-Msys "pacman -Sy --noconfirm --needed $switchPackages") -ne 0) { Fail "pacman could not install the Switch packages." }
         }
     } else { Say "OK: $devkit with the Switch packages" }
 }
@@ -136,10 +280,26 @@ if ($CheckOnly) {
     exit 0
 }
 
+# The build reads these (tools\win\env.ps1, tools\win\installer_build.py); a developer's env.local.ps1 only fills what
+# is still unset.
+if ($FromSource) {
+    $env:SA2_LLVM = $dirs.llvm
+    $env:SA2_WINSYSROOT = $sysroot
+    $env:SA2_CMAKE_BIN = Join-Path $dirs.cmake 'bin'
+    $env:SA2_NINJA_BIN = $dirs.ninja
+    $env:PATH = "$(Join-Path $dirs.git 'cmd');$env:PATH"
+} else {
+    $env:FIGHTINGNX_TOOLS = $packDir
+}
+$env:DEVKITPRO = $devkit
+
+if ($Game) {
+    Write-Host ""
+    Write-Host "All tools are ready. Building from $Game ..." -ForegroundColor Green
+    & $pythonExe -u (Join-Path $root 'tools\win\installer_build.py') build --game $Game --devkitpro $devkit
+    exit $LASTEXITCODE
+}
+
 Write-Host ""
 Write-Host "All tools are ready. Opening the installer..." -ForegroundColor Green
-$pythonw = Join-Path (Split-Path $python) 'pythonw.exe'
-if (-not (Test-Path $pythonw)) { $pythonw = $python }
-$env:DEVKITPRO = $devkit
-if ($llvm -and $llvm -ne 'env.local.ps1') { $env:SA2_LLVM = $llvm }  # the installer builds with this clang
-Start-Process $pythonw -ArgumentList "`"$(Join-Path $root 'tools\win\installer.py')`"" -WorkingDirectory $root
+Start-Process (Join-Path $pyDir 'pythonw.exe') -ArgumentList "`"$(Join-Path $root 'tools\win\installer.py')`"" -WorkingDirectory $root

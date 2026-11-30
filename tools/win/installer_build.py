@@ -10,7 +10,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-from urllib.request import urlopen
 from zipfile import ZipFile
 
 
@@ -47,6 +46,9 @@ LTO_JOBS = str(max(1, min(8, os.cpu_count() or 4, int(_RAM_GB // 4))))
 DXC = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2407/dxc_2024_07_31.zip"
 DXC_SHA256 = "e2627f004f0f9424d8c71ea1314d04f38c5a5096884ae9217f1f18bd320267b5"
 SPIRV_CROSS = "57e4efcc84112abcd426dc5ec248b5339bee04f2"
+# The tools pack (tools/win/tools_pack.py; tools/win/bootstrap.ps1 downloads and unpacks it): the prebuilt Windows
+# tools. With it, no LLVM, Microsoft C++ headers, Git or tool build is needed: only Python and devkitPro.
+TOOLS = Path(os.environ["FIGHTINGNX_TOOLS"]) if os.environ.get("FIGHTINGNX_TOOLS") else None
 
 
 def validate_game(game):
@@ -118,6 +120,8 @@ def build_environment(devkit):
     env = os.environ.copy()
     env.update(DEVKITPRO=devkit.as_posix(), FNC_INSTALL_ROOT=str(ROOT), PYTHONUNBUFFERED="1")
     env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent), env["PATH"]))
+    if TOOLS:
+        return pack_environment(env, devkit)
     if not (env.get("SA2_LLVM") and _is_msvc_clang(Path(env["SA2_LLVM"]))):
         env.pop("SA2_LLVM", None)
         llvm = _find_msvc_clang(env["PATH"])
@@ -160,6 +164,24 @@ def build_environment(devkit):
     return env
 
 
+def pack_environment(env, devkit):
+    """The build environment from the tools pack: its CMake, Ninja and tools first on PATH, xxhash from its wheel."""
+    if not (TOOLS / "manifest.json").is_file():
+        raise ValueError(f"The tools pack in {TOOLS} is incomplete (no manifest.json). Run the setup again.")
+    env["PATH"] = os.pathsep.join((str(TOOLS / "cmake/bin"), str(TOOLS / "ninja"), str(TOOLS / "bin"), env["PATH"]))
+    env["DEVKITPRO"] = devkit.as_posix()  # forward slashes: GCC's specs read a backslash as an escape
+    env["FNC_ZSTD"] = str(devkit / "msys2/usr/bin/zstd.exe")
+    for executable in ("cmake", "ninja"):
+        if not shutil.which(executable, path=env["PATH"]):
+            raise ValueError(f"{executable} is missing from the tools pack in {TOOLS}. Run the setup again.")
+    try:
+        import xxhash  # noqa: F401
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--find-links", str(TOOLS / "wheels"),
+                        "xxhash"], check=True)
+    return env
+
+
 def link_game(game, env):
     assets = ROOT / "assets"
     assets.mkdir(exist_ok=True)
@@ -181,10 +203,22 @@ def install_dxc():
     files = ("bin/x64/dxc.exe", "bin/x64/dxcompiler.dll", "bin/x64/dxil.dll", "lib/x64/dxcompiler.lib")
     if all((folder / name).is_file() for name in files):
         return
-    print("Downloading Microsoft's DirectX Shader Compiler", flush=True)
+    # FIGHTINGNX_DOWNLOADS (tools/win/bootstrap.ps1): a download folder kept across clean-machine tests.
+    cached = Path(os.environ["FIGHTINGNX_DOWNLOADS"]) / DXC.rsplit("/", 1)[-1] if os.environ.get("FIGHTINGNX_DOWNLOADS") else None
     with tempfile.TemporaryFile() as archive:
-        with urlopen(DXC, timeout=60) as response:
-            shutil.copyfileobj(response, archive)
+        if cached and cached.is_file():
+            with cached.open("rb") as source:
+                shutil.copyfileobj(source, archive)
+        else:
+            print("Downloading Microsoft's DirectX Shader Compiler", flush=True)
+            # Windows' curl.exe, not urllib: Python's SSL only sees the root certificates Windows already has, and a
+            # fresh Windows adds them on first use by its own TLS stack (CERTIFICATE_VERIFY_FAILED on a clean PC).
+            with tempfile.TemporaryDirectory() as folder:
+                part = Path(folder) / "dxc.zip"
+                subprocess.run([str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/curl.exe"),
+                                "-fsSL", "--retry", "5", "--connect-timeout", "30", "-o", str(part), DXC], check=True)
+                with part.open("rb") as source:
+                    shutil.copyfileobj(source, archive)
         archive.seek(0)
         digest = hashlib.sha256()
         for chunk in iter(lambda: archive.read(65536), b""):
@@ -192,6 +226,11 @@ def install_dxc():
         if digest.hexdigest() != DXC_SHA256:
             raise ValueError("The DXC archive checksum did not match.")
         archive.seek(0)
+        if cached and not cached.is_file():
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            with cached.open("wb") as copy:
+                shutil.copyfileobj(archive, copy)
+            archive.seek(0)
         with ZipFile(archive) as package:
             for name in (*files, "LICENSE-LLVM.txt", "LICENSE-MIT.txt", "LICENSE-MS.txt"):
                 dest = folder / name
@@ -199,6 +238,61 @@ def install_dxc():
                 temporary = dest.with_suffix(dest.suffix + ".tmp")
                 temporary.write_bytes(package.read(name))
                 temporary.replace(dest)
+
+
+# Sphaira 1.0.0 (GPL-3.0, github.com/ITotalJustice/sphaira): the version whose HOME menu forwarders are known to give
+# FightingNX all 4 CPU cores (README, "4-core forwarder"; the maintainer's console runs this exact file).
+SPHAIRA = "https://github.com/ITotalJustice/sphaira/releases/download/1.0.0/sphaira.zip"
+SPHAIRA_SHA256 = "198ca33684adf69080b9cb901db101e5a1e66c364decbb0273df06b53fbc6dac"
+
+
+def fetch_sphaira(sd_root):
+    """Sphaira 1.0.0 into switch/sphaira-1.0.0/ (its own folder: a newer Sphaira already on the card is left alone)."""
+    dest = sd_root / "switch/sphaira-1.0.0/sphaira.nro"
+    if dest.is_file():
+        return
+    cached = Path(os.environ["FIGHTINGNX_DOWNLOADS"]) / "sphaira-1.0.0.zip" if os.environ.get("FIGHTINGNX_DOWNLOADS") else None
+    with tempfile.TemporaryDirectory() as folder:
+        part = Path(folder) / "sphaira.zip"
+        if cached and cached.is_file():
+            shutil.copyfile(cached, part)
+        else:
+            print("Downloading Sphaira 1.0.0 (to make the HOME menu icon)", flush=True)
+            subprocess.run([str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/curl.exe"),
+                            "-fsSL", "--retry", "5", "--connect-timeout", "30", "-o", str(part), SPHAIRA], check=True)
+        if hashlib.sha256(part.read_bytes()).hexdigest() != SPHAIRA_SHA256:
+            raise ValueError("The Sphaira download's checksum did not match.")
+        if cached and not cached.is_file():
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(part, cached)
+        with ZipFile(part) as package:
+            data = package.read("switch/sphaira/sphaira.nro")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temporary = dest.with_suffix(".nro.tmp")
+    temporary.write_bytes(data)
+    temporary.replace(dest)
+
+
+FORWARDER_GUIDE = """FightingNX: smoother fights with all 4 CPU cores
+=================================================
+
+Started from the Homebrew Menu, FightingNX gets 3 of the Switch's 4 CPU cores. Started from its own icon on the
+HOME menu (a "forwarder"), it gets all 4: fewer stutters and audio dropouts. You make the icon once, on the Switch:
+
+1. In the Homebrew Menu, open Sphaira (it was copied to switch/sphaira-1.0.0 with FightingNX).
+2. Press Y (Menu) -> Advanced -> Install options, and turn installing on for the system you use.
+3. Back in the list, select FightingNX, press X (Options) -> Install forwarder.
+4. Go back to the HOME menu and start FightingNX from its new icon.
+
+Check: hold - for 3 seconds in the game. The mod menu shows an orange "Running on 3 of 4 CPU cores" note only
+when it has 3; with the forwarder the note is gone.
+
+Notes:
+- Installed icons only start on a console whose custom firmware accepts them (signature patches). If the icon does
+  not start, keep using the Homebrew Menu: the game works the same, just with 3 cores.
+- Installing anything that is not from Nintendo can get a console banned if that system goes online. Do this on an
+  emuMMC that you keep offline from Nintendo.
+"""
 
 
 def cmake(source, build, *options, env):
@@ -218,17 +312,24 @@ def script(name, *args, env):
 def prepare(game, env):
     stage("Preparing build dependencies")
     if not (ROOT / "sdk/thirdparty/glslang/CMakeLists.txt").is_file():
-        script("fetch_thirdparty.py", env=env)
-    install_dxc()
+        if TOOLS:
+            script("fetch_thirdparty.py", "--source", TOOLS / "rexglue-sdk", env=env)
+        else:
+            script("fetch_thirdparty.py", env=env)
+    if not TOOLS:
+        install_dxc()
     link_game(game, env)
     stage("Recompiling your game")
     host = OUT / "host"
     common = ("-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
               "-DCMAKE_C_FLAGS=-march=x86-64-v2", "-DCMAKE_CXX_FLAGS=-march=x86-64-v2",
               "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5")
-    cmake(ROOT / "sdk", host, *common, env=env)
-    compile_target(host, "rexglue", env=env)
-    generator = ROOT / "sdk/out/win-amd64/rexglue.exe"
+    if TOOLS:
+        generator = TOOLS / "bin/rexglue.exe"
+    else:
+        cmake(ROOT / "sdk", host, *common, env=env)
+        compile_target(host, "rexglue", env=env)
+        generator = ROOT / "sdk/out/win-amd64/rexglue.exe"
     generated = ROOT / "app/generated/rexglue.cmake"
     stamp = OUT / "codegen.ok"
     inputs = (generator, game / "default.xex", ROOT / "app/fnc_manifest.toml",
@@ -246,6 +347,8 @@ def prepare(game, env):
             ROOT / "tools/codegen.ps1", "-Rexglue", generator, "-Flavor", "optimised", env=env)
         stamp.touch()
     SHADERS.mkdir(parents=True, exist_ok=True)
+    if TOOLS:
+        return  # the PC project only builds XenosRecomp, which the pack has
     cmake(ROOT / "app", PC, *common, "-DSA2_RENUT_RENDERER=ON",
           "-DBANJO_RENUT_EARLY_ALPHA=OFF", f"-DFNC_SHADER_DUMP_DIR={SHADERS.as_posix()}",
           f"-DRENUT_SHADER_CAPTURE_DIR={SHADERS.as_posix()}", env=env)
@@ -254,6 +357,9 @@ def prepare(game, env):
 def extract_shaders(game, env):
     """Every shader container from the game's own archives (tools/fnc_extract_shaders.py): no capture run."""
     stage("Extracting the shaders from your game files")
+    if TOOLS:
+        (ROOT / "out/lzxdec").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(TOOLS / "bin/lzxdec.dll", ROOT / "out/lzxdec/lzxdec.dll")
     clang = shutil.which("clang", path=env["PATH"])
     script("fnc_extract_shaders.py", "--game", game, "--out", SHADERS, *(("--clang", clang) if clang else ()),
            env=env)
@@ -422,6 +528,10 @@ def host_shader_tools(devkit, env):
     tools = ROOT / "out/deko3d_tools"
     spirv_cross = tools / "spirv-cross-build"
     uam = tools / "uam-build"
+    if TOOLS:
+        for name, folder in (("spirv-cross.exe", spirv_cross), ("uam.exe", uam)):
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(TOOLS / "bin" / name, folder / name)
     if (spirv_cross / "spirv-cross.exe").is_file() and (uam / "uam.exe").is_file():
         return
     stage("Building the shader tools")
@@ -464,8 +574,11 @@ def shader_package(devkit, env):
         spirv = folder / "spirv"
         spirv.mkdir()
         shader_env = dict(env, BANJO_DEKO3D_SPIRV_DIR=str(spirv))
-        compile_target(PC, "renut_xenos_recomp", env=env)
-        recompiler = PC / "xenos_recomp/build/XenosRecomp/XenosRecomp.exe"
+        if TOOLS:
+            recompiler = TOOLS / "bin/XenosRecomp.exe"
+        else:
+            compile_target(PC, "renut_xenos_recomp", env=env)
+            recompiler = PC / "xenos_recomp/build/XenosRecomp/XenosRecomp.exe"
         output = PC / "renut_gpu/shader_cache.cpp"
         output.parent.mkdir(parents=True, exist_ok=True)
         run(recompiler, SHADERS, output,
@@ -481,7 +594,15 @@ def shader_package(devkit, env):
         script("deko3d_shader_package.py", "--glsl", folder / "optimized", env=env)
 
 
-def package(game, nro):
+def save_setting(path, key, value):
+    """One `key = value` line in FNCReborn.toml (the game's saved choices, also written by its mod menu)."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    lines = [line for line in lines if line.split("=", 1)[0].strip() != key]
+    lines.append(f"{key} = {value}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def package(game, nro, overclock=None):
     dest = SD_ROOT / "switch/fnc-nx"
     dest.mkdir(parents=True, exist_ok=True)
     # Skip copying the disc again after recompiling the same dump.
@@ -496,9 +617,14 @@ def package(game, nro):
     config = dest / "fnc-nx.toml"
     if not config.exists():
         shutil.copyfile(ROOT / "app/fnc-nx-switch.toml", config)
+    if overclock is not None:
+        save_setting(dest / "FNCReborn.toml", "fnc_overclock", "true" if overclock else "false")
     staged = dest / "fnc-nx.nro.tmp"
     shutil.copyfile(nro, staged)
     staged.replace(dest / "fnc-nx.nro")
+    # The 4-core HOME menu icon: Sphaira to make it, and the steps next to the game.
+    fetch_sphaira(SD_ROOT)
+    (dest / "HOME-MENU-ICON.txt").write_text(FORWARDER_GUIDE, encoding="utf-8")
 
 
 def main():
@@ -506,10 +632,14 @@ def main():
     parser.add_argument("action", choices=("build",))
     parser.add_argument("--game", required=True, type=Path)
     parser.add_argument("--devkitpro", required=True, type=Path)
+    parser.add_argument("--overclock", choices=("on", "off"), default="on",
+                        help="CPU 1785 / GPU 768 / memory 1600 MHz while the game runs (the mod menu switches it)")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("The FightingNX installer requires Windows.")
     game, devkit = args.game.resolve(), args.devkitpro.resolve()
+    # out\installer\ holds the build's stamps; the tool build used to create it on the way (sandbox, 2026-11-30).
+    OUT.mkdir(parents=True, exist_ok=True)
     try:
         validate_game(game)
         stage("Checking your build tools")
@@ -522,7 +652,7 @@ def main():
             ROOT / "tools/win/build_switch.ps1", "-BuildDir", OUT / "switch",
             "-NoNvk", "-Jobs", JOBS, "-LtoJobs", LTO_JOBS, env=env)
         stage("Preparing the SD card folder")
-        package(game, OUT / "switch/sa2.nro")
+        package(game, OUT / "switch/sa2.nro", overclock=args.overclock == "on")
         stage("Switch folder ready")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"\n{error}\n")

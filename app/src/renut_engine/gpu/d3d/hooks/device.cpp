@@ -64,6 +64,10 @@
 
 using namespace renut::gpu;
 
+#if RENUT_GAME_FNC
+void FncCheckLateConstantsAtSwap();  // fnc-nx crowd diagnosis: hooks/draw.cpp
+#endif
+
 // sa2-nx: frames the game has presented (src/sa2_d3d_trace.cpp; the test recorder waits on it).
 extern std::atomic<uint64_t> g_sa2_game_frames;
 REXCVAR_DECLARE(bool, sa2_renut_gamma_ramp);  // sa2-nx (2026-10-20): backend/present.cpp
@@ -943,6 +947,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     }
 #endif
   }
+#if RENUT_GAME_FNC
+  FncCheckLateConstantsAtSwap();  // fnc-nx crowd diagnosis (fnc_diag_late_constants; hooks/draw.cpp)
+#endif
   // sa2-nx: the console's vertical blank paced SA2's frames (its game speed follows them): sa2_renut_pacing.cpp.
   sa2::renut::PaceSwap(device_va);
   // sa2-nx: SA2's game frame count (src/sa2_d3d_trace.cpp: the flip, which only the GPU's vblank interrupt reaches).

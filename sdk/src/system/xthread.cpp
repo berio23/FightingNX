@@ -54,6 +54,25 @@ REXCVAR_DEFINE_INT32(fnc_audio_mixer_priority, REX_SWITCH_PRIO_PRESENT + 1, "Aud
                      "Switch priority of the Fight Night Champion DAC thread (RwAudioCore, lower is more urgent)")
     .range(REX_SWITCH_PRIO_AUDIO, REX_SWITCH_PRIO_GUEST)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fnc-nx (2026-11-30, 60 fps fights): the priority of the fight simulation and the job threads it waits on (FGGameSim,
+// Job Thread 0/2/3). At 60 fps FGGameRender's extra frames took the CPU FGGameSim needed (sim 42-45 ticks/s of 60:
+// slow motion). One step above the guest band (FGGameRender stays at 0x3B, the lowest an application may use), the
+// sim and its jobs win when the cores are full and the frame rate gives instead. Raising FGGameSim alone was tried and
+// spun on its jobs (see FncApplyRole below); here the jobs rise with it.
+REXCVAR_DEFINE_INT32(fnc_sim_priority, REX_SWITCH_PRIO_GUEST, "Game",
+                     "Switch priority of Fight Night Champion's FGGameSim and Job Thread 0/2/3 (lower is more urgent; "
+                     "0x3B = the render thread's and the other guest threads')")
+    .range(REX_SWITCH_PRIO_PRESENT + 3, REX_SWITCH_PRIO_GUEST)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fnc-nx (2026-11-30, 60 fps fights): the cores FNC's busy threads prefer. 0: as before (FGGameSim and Job Thread 0 on
+// core 0; FGGameRender and Job Thread 2 on core 1, where Renut's render thread is pinned; Job Thread 3 on core 3), which
+// asked about 113 % of core 0 and 139 % of core 1 in a 60 fps fight while cores 2 and 3 ran at about 45 %.
+// 1 (with the fourth core): FGGameSim alone on 0; Job Thread 2 with Renut's render thread on 1; Job Thread 0 with the
+// audio job and XMA on 2; FGGameRender with Job Thread 3 on 3.
+REXCVAR_DEFINE_INT32(fnc_core_layout, 0, "Game",
+                     "Fight Night Champion's preferred cores for its busy threads: 0 as before, 1 balanced over 4 cores")
+    .range(0, 1)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(fnc_audio_job_priority, REX_SWITCH_PRIO_PRESENT + 2, "Audio",
                      "Switch priority of the Fight Night Champion audio DSP job thread (Job Thread 4, lower is more urgent)")
     .range(REX_SWITCH_PRIO_PRESENT + 1, REX_SWITCH_PRIO_GUEST)
@@ -62,6 +81,26 @@ REXCVAR_DEFINE_INT32(fnc_audio_job_priority, REX_SWITCH_PRIO_PRESENT + 2, "Audio
 namespace {
 // sa2-nx (2026-10-20, RexSetGuestThreadCoreLayout): the guest threads' cores besides the main thread's (0: the
 // process's, as before), and the preferred one among them, for the threads created from then on.
+// fnc-nx: the preferred core of FNC thread role 1-5 (FGGameSim, FGGameRender, Job Thread 0/2/3), -1 for none.
+int FncPreferredCore(uint8_t role, uint32_t mask) {
+  const bool four = (mask & 0x8) != 0;
+  if (four && REXCVAR_GET(fnc_core_layout) == 1) {
+    switch (role) {
+      case 1: return 0;
+      case 2: return 3;
+      case 3: return 2;
+      case 4: return 1;
+      case 5: return 3;
+      default: return -1;
+    }
+  }
+  switch (role) {
+    case 1: case 3: return 0;
+    case 2: case 4: return 1;
+    case 5: return four ? 3 : 2;
+    default: return -1;
+  }
+}
 std::atomic<uint32_t> g_guest_core_mask{0};
 std::atomic<int32_t> g_guest_core_preferred{-1};
 // sa2-nx (2026-10-20): each guest thread applies the layout itself (RexSetGuestThreadCoreLayout below): the layout's
@@ -113,14 +152,10 @@ void ApplyGuestCoreLayoutAtWait() {
       const uint32_t mask = g_guest_core_mask.load(std::memory_order_relaxed);
       if (mask) {
         int preferred = g_guest_core_preferred.load(std::memory_order_relaxed);
-        if (role == 5) {
-          preferred = (mask & 0x8) ? 3 : 2;  // Job Thread 3 takes the fourth core when the process has it
-        } else if (is_audio_job()) {
+        if (is_audio_job()) {
           preferred = 2;
-        } else if (role == 2 || role == 4) {
-          preferred = 1;
-        } else if (role == 1 || role == 3) {
-          preferred = 0;
+        } else if (const int core = FncPreferredCore(role, mask); core >= 0) {
+          preferred = core;  // Job Thread 3 takes the fourth core when the process has it (fnc_core_layout)
         }
         RexSwitchSetCurrentThreadMask(preferred, mask);
       }
@@ -136,18 +171,16 @@ void ApplyGuestCoreLayoutAtWait() {
     t_fnc_role_applied = role;
     const uint32_t mask = g_guest_core_mask.load(std::memory_order_relaxed);
     const uint32_t effective_mask = mask ? mask : 0x7u;
-    if (role == 1) {
-      // Not raised above the job threads: FGGameSim waits on their jobs, and at 0x39 (wave 1, 2026-11-28) it spun
-      // at 78 % CPU instead of 45 % while they waited, with 81-110 late frames / 10 s and 70-100 audio dropouts.
-      RexSwitchSetCurrentThreadMask(0, effective_mask);
-    } else if (role == 2) {
-      RexSwitchSetCurrentThreadMask(1, effective_mask);
-    } else if (role == 3) {
-      RexSwitchSetCurrentThreadMask(0, effective_mask);
-    } else if (role == 4) {
-      RexSwitchSetCurrentThreadMask(1, effective_mask);
-    } else if (role == 5) {
-      RexSwitchSetCurrentThreadMask((effective_mask & 0x8) ? 3 : 2, effective_mask);
+    // Not raised above the job threads alone: FGGameSim waits on their jobs, and at 0x39 (wave 1, 2026-11-28) it
+    // spun at 78 % CPU instead of 45 % while they waited, with 81-110 late frames / 10 s and 70-100 audio dropouts
+    // (fnc_sim_priority raises them together).
+    RexSwitchSetCurrentThreadMask(FncPreferredCore(role, effective_mask), effective_mask);
+    if (role != 2) {
+      if (const int priority = REXCVAR_GET(fnc_sim_priority); priority != REX_SWITCH_PRIO_GUEST) {
+        const bool ok = RexSwitchSetCurrentThreadPriorityOk(priority);
+        REXSYS_INFO("[fnc] {} at priority {:#x}: {}", role == 1 ? "FGGameSim" : "a job thread of the sim", priority,
+                    ok ? "set" : "FAILED");
+      }
     }
   }
 

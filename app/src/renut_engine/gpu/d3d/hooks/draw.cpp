@@ -14,8 +14,11 @@
  * instead. Neither takes State().mutex here.
  */
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -36,6 +39,15 @@
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/render/surfaces.h"
+#include "renut_engine/gpu/fnc_late_constants.h"
+
+#include <rex/cvar.h>
+
+REXCVAR_DEFINE_BOOL(fnc_late_constants, false, "Banjo/Renut",
+                    "fnc-nx: LOAD_ALU_CONSTANT data the engine fills after the draw is taken after the frame's Swap, "
+                    "as the GPU reads it (renut_engine/gpu/fnc_late_constants.h)");
+REXCVAR_DEFINE_BOOL(fnc_diag_late_constants, false, "Banjo/Diagnostics",
+                    "fnc-nx crowd diagnosis: log LOAD_ALU_CONSTANT data the engine changed after its draw");
 #include "renut_engine/gpu/backend/video.h"
 
 using namespace renut::gpu;
@@ -833,15 +845,158 @@ BANJO_RENUT_HOOK_RAW(sub_82CE5B48) {
   g_fnc_pending_loads.push_back({device, start, data, count, type != 0});
 }
 
+// fnc-nx crowd diagnosis: a LOAD_ALU_CONSTANT's data as Renut took it at the draw, checked again ~2 frames later:
+// a change means the engine filled it after the draw (the GPU reads it when it runs the packet, Renut at the draw).
+static uint64_t FncHashGuest(u32 va, u32 bytes) {
+  const u8 *p = GuestPtr<const u8>(va);
+  uint64_t h = 1469598103934665603ull;
+  for (u32 i = 0; p && i < bytes; ++i)
+    h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+struct FncLoadCheck {
+  u32 start, data, count;
+  bool pixel;
+  uint64_t hash;
+  std::chrono::steady_clock::time_point at;
+};
+static std::mutex g_fnc_load_checks_mutex;
+static std::vector<FncLoadCheck> g_fnc_load_checks;
+
+// fnc-nx (2026-11-30): late-filled loads (renut_engine/gpu/fnc_late_constants.h). Their register ranges, learned at the
+// Swaps (key: pixel << 31 | start << 12 | count; 0 = free).
+static std::atomic<uint32_t> g_fnc_late_keys[16];
+static std::atomic<uint64_t> g_fnc_swaps{0};
+static std::mutex g_fnc_swap_mutex;
+static std::condition_variable g_fnc_swap_cv;
+static thread_local std::vector<renut::gpu::fnc_late::LateLoad> g_fnc_draw_late;
+
+static uint32_t FncLateKey(bool pixel, u32 start, u32 count) {
+  return (pixel ? 1u << 31 : 0u) | ((start & 0x7FFFFu) << 12) | (count & 0xFFFu);
+}
+static bool FncIsLate(uint32_t key) {
+  for (auto &k : g_fnc_late_keys) {
+    const uint32_t v = k.load(std::memory_order_relaxed);
+    if (!v)
+      return false;
+    if (v == key)
+      return true;
+  }
+  return false;
+}
+static void FncLearnLate(uint32_t key) {
+  for (auto &k : g_fnc_late_keys) {
+    uint32_t expected = 0;
+    if (k.load(std::memory_order_relaxed) == key || k.compare_exchange_strong(expected, key))
+      return;
+  }
+}
+
+// At the game's Swap (when the frame goes to the GPU): the frame's loads compared with their data now. A load whose data
+// changed since its draw was filled late: its range is learned, and its later draws take the data after the Swap.
+// Then the Swap is counted, for the render thread's waits.
+void FncCheckLateConstantsAtSwap() {
+  static const bool log = REXCVAR_GET(fnc_diag_late_constants);
+  // Off (the default): nothing is recorded, hashed or waited for (13.6 % of FGGameRender in a 60 fps fight when it
+  // hashed every load twice a frame regardless).
+  static const bool active = log || REXCVAR_GET(fnc_late_constants);
+  if (!active)
+    return;
+  {
+    std::lock_guard lock(g_fnc_load_checks_mutex);
+    static uint32_t changed = 0, checked = 0, frames = 0;
+    for (const FncLoadCheck &c : g_fnc_load_checks) {
+      ++checked;
+      if (FncHashGuest(c.data, c.count * 16) == c.hash)
+        continue;
+      const uint32_t key = FncLateKey(c.pixel, c.start, c.count);
+      if (!FncIsLate(key)) {
+        FncLearnLate(key);
+        RGPU_INFO("[fnc constants] LOAD_ALU_CONSTANT {} c{}-c{} is filled after its draws: taken after the frame's "
+                  "Swap from now on",
+                  c.pixel ? "pixel" : "vertex", c.start, c.start + c.count - 1);
+      }
+      if (log && changed++ < 40)
+        RGPU_WARN("[fnc constants] LOAD_ALU_CONSTANT {} c{}-c{} from {:08X} changed between its draw and the frame's "
+                  "Swap (filled late)",
+                  c.pixel ? "pixel" : "vertex", c.start, c.start + c.count - 1, c.data);
+    }
+    g_fnc_load_checks.clear();
+    if (log && ++frames % 600 == 0)
+      RGPU_INFO("[fnc constants] late-fill check at Swap: {} of {} loads changed after their draw", changed, checked);
+  }
+  {
+    std::lock_guard lock(g_fnc_swap_mutex);
+    g_fnc_swaps.fetch_add(1, std::memory_order_release);
+  }
+  g_fnc_swap_cv.notify_all();
+}
+
 void FncApplyPendingConstantLoads() {
   if (g_fnc_pending_loads.empty())
     return;
+  const auto now = std::chrono::steady_clock::now();
   for (const FncPendingLoad &load : g_fnc_pending_loads) {
     g_fnc_owned_device = load.device;
     FncMirrorOwnedConstants(load.pixel, load.start, load.data, load.count);
+    static const bool active = REXCVAR_GET(fnc_diag_late_constants) || REXCVAR_GET(fnc_late_constants);
+    if (!active)
+      continue;
+    if (FncIsLate(FncLateKey(load.pixel, load.start, load.count)))
+      g_fnc_draw_late.push_back({load.data, load.start, load.count, load.pixel});
+    std::lock_guard lock(g_fnc_load_checks_mutex);
+    if (g_fnc_load_checks.size() < 8192)
+      g_fnc_load_checks.push_back({load.start, load.data, load.count, load.pixel,
+                                   FncHashGuest(load.data, load.count * 16), now});
   }
   g_fnc_pending_loads.clear();
 }
+
+namespace renut::gpu::fnc_late {
+
+void TakeForDraw(std::vector<LateLoad> &out, uint64_t &swaps) {
+  out.clear();
+  if (g_fnc_draw_late.empty())
+    return;
+  static const bool on = REXCVAR_GET(fnc_late_constants);
+  if (!on) {
+    g_fnc_draw_late.clear();
+    return;
+  }
+  out.swap(g_fnc_draw_late);
+  swaps = g_fnc_swaps.load(std::memory_order_acquire);
+}
+
+void Apply(const std::vector<LateLoad> &loads, uint64_t swaps, u8 *device, uint64_t *vs_dirty, uint64_t *ps_dirty) {
+  if (loads.empty() || !device)
+    return;
+  if (g_fnc_swaps.load(std::memory_order_acquire) <= swaps) {
+    // Bounded: a Swap that waits for this thread (a full queue) must not deadlock; the draw then takes the data as is.
+    std::unique_lock lock(g_fnc_swap_mutex);
+    if (!g_fnc_swap_cv.wait_for(lock, std::chrono::milliseconds(50),
+                                [&] { return g_fnc_swaps.load(std::memory_order_acquire) > swaps; })) {
+      static std::atomic<uint32_t> timeouts{0};
+      if (timeouts.fetch_add(1, std::memory_order_relaxed) < 4)
+        RGPU_WARN("[fnc constants] a late-filled draw waited 50 ms for the frame's Swap: drawn with the data as is");
+    }
+  }
+  for (const LateLoad &l : loads) {
+    if (l.start >= 256)
+      continue;
+    const u32 count = std::min<u32>(l.count, 256 - l.start);
+    const u8 *src = GuestPtr<const u8>(l.data);
+    if (!src)
+      continue;
+    std::memcpy(device + 0x480 + (l.pixel ? 0x1300u : 0x300u) + l.start * 16, src, size_t(count) * 16);
+    uint64_t *dirty = l.pixel ? ps_dirty : vs_dirty;
+    if (dirty) {
+      for (u32 g = l.start / 4; g <= (l.start + count - 1) / 4 && g < 64; ++g)
+        *dirty |= uint64_t(1) << (63 - g);
+    }
+  }
+}
+
+}  // namespace renut::gpu::fnc_late
 
 BANJO_RENUT_HOOK_RAW(sub_8245AD18) {
   const u32 start = ctx.r4.u32, data = ctx.r5.u32, count = ctx.r6.u32, mode = ctx.r7.u32;

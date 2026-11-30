@@ -1,97 +1,345 @@
-"""FightingNX desktop installer. The build runs in a separate process."""
+"""FightingNX desktop installer. The build runs in a separate process (tools/win/installer_build.py).
 
+The window is a boxing ring seen from ringside: Fight Night Champion's blue canvas, red / white / blue ropes, a red
+and a blue corner. The build's stages are the rounds of the fight; the bell rings at the start and at the end.
+"""
+
+import ctypes
+import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import random
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
+import tkinter.font as tkfont
+import wave
 
-from installer_build import ROOT, OUT, SD_ROOT, validate_game
+from installer_build import ROOT, OUT, SD_ROOT, FORWARDER_GUIDE, validate_game
+
+# ---- the ring's colours ---------------------------------------------------------------------------------------
+ARENA = "#0D1A2E"        # the dark arena around the ring
+CROWD = ("#14243C", "#182A45", "#1D314F")
+SPOT = "#2C4468"         # the spotlight's brightest cone
+MAT = "#2A5C9A"          # Fight Night Champion's blue canvas
+MAT_EDGE = "#234F86"
+MAT_PAINT = "#3A72B5"    # the logo painted on the canvas
+APRON = "#101F36"
+ROPE_RED, ROPE_WHITE, ROPE_BLUE = "#C4162F", "#E9E6DF", "#1E3F7C"
+STEEL = "#AEB6C2"
+GOLD = "#D9A93B"         # the belt: only the main action and the round
+GOLD_HOT = "#E8BE5A"
+TEXT = "#EEF1F5"
+MUTED = "#9DB0C9"
+FIELD = "#14243C"
+FIELD_LINE = "#2A3E5E"
+
+W, H = 920, 660          # logical size; drawn at the screen's scale
+LOG_H = 230
+
+# The build's stages (installer_build.py, "::stage::" lines) are the rounds; the last line means the fight is won.
+ROUNDS = ("Checking your build tools", "Preparing build dependencies", "Recompiling your game",
+          "Extracting the shaders from your game files", "Building the shader tools",
+          "Translating captured shaders for Switch", "Building the Switch app", "Preparing the SD card folder")
+DONE_STAGE = "Switch folder ready"
 
 
-class Installer(ttk.Frame):
+def reduced_motion():
+    """Windows' "Show animations in Windows" off (SPI_GETCLIENTAREAANIMATION): no motion."""
+    try:
+        on = ctypes.c_bool(True)
+        ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0)
+        return not on.value
+    except (AttributeError, OSError):
+        return False
+
+
+def blend(a, b, t):
+    """The colour t of the way from a to b (#rrggbb)."""
+    pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(pa, pb))
+
+
+def bell_sound(strikes):
+    """A boxing bell, synthesised (no sound file): inharmonic partials with a long decay, struck `strikes` times."""
+    path = Path(tempfile.gettempdir()) / f"fightingnx-bell-{strikes}.wav"
+    if path.is_file():
+        return path
+    rate, length = 22050, 1.0 + 0.32 * (strikes - 1) + 1.4
+    partials = ((1.0, 1.0), (2.01, 0.55), (2.76, 0.45), (5.40, 0.18), (8.93, 0.08))
+    f0 = 880.0
+    frames = bytearray()
+    for n in range(int(rate * length)):
+        t = n / rate
+        v = 0.0
+        for k in range(strikes):
+            s = t - 0.32 * k
+            if s < 0:
+                continue
+            for ratio, gain in partials:
+                v += gain * math.exp(-s * (2.2 + ratio * 0.9)) * math.sin(2 * math.pi * f0 * ratio * s)
+        frames += struct.pack("<h", max(-32767, min(32767, int(v * 6500))))
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    return path
+
+
+def ring_bell(strikes):
+    def play():
+        try:
+            import winsound
+            winsound.PlaySound(str(bell_sound(strikes)), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        except (ImportError, RuntimeError, OSError):
+            pass
+    threading.Thread(target=play, daemon=True).start()
+
+
+class RingInstaller:
     def __init__(self, window):
-        super().__init__(window, padding=26)
         self.window = window
+        self.s = window.winfo_fpixels("1i") / 96.0  # the screen's scale (the process is DPI aware)
+        self.still = reduced_motion()
         self.events = Queue()
         self.busy = False
-        self.fields = []
-        self.status = tk.StringVar(value="Select your extracted game folder.")
+        self.round = -1
+        self.log_open = False
+        self.started = 0.0
+        self.spot = 0.35        # the spotlight: dim until the fight starts
+        self.rope_kick = None   # when the ropes were last hit (time.monotonic())
+
+        families = set(tkfont.families(window))
+        display = "Bahnschrift SemiBold Condensed" if "Bahnschrift SemiBold Condensed" in families else "Segoe UI Semibold"
+        body = "Bahnschrift" if "Bahnschrift" in families else "Segoe UI"
+        self.f_logo = tkfont.Font(family=display, size=52)
+        self.f_round = tkfont.Font(family=display, size=26)
+        self.f_clock = tkfont.Font(family=display, size=18)
+        self.f_sub = tkfont.Font(family=body, size=13)
+        self.f_label = tkfont.Font(family=body, size=10)
+        self.f_small = tkfont.Font(family=body, size=9)
+        self.f_button = tkfont.Font(family=display, size=17)
+        self.f_log = tkfont.Font(family="Consolas", size=9)
+
+        window.title("FightingNX")
+        window.configure(bg=ARENA)
+        window.resizable(False, False)
+        self.canvas = tk.Canvas(window, width=self.px(W), height=self.px(H), bg=ARENA, highlightthickness=0)
+        self.canvas.pack(side="top")
         self.game = tk.StringVar()
         devkit = os.environ.get("DEVKITPRO", "")
         self.devkit = tk.StringVar(value=devkit if Path(devkit).is_absolute() and Path(devkit).exists()
                                    else r"C:\devkitPro")
+        self.overclock = tk.BooleanVar(value=True)
+        self.draw_arena()
+        self.draw_ring()
+        self.draw_controls()
+        self.make_log()
+        self.game.trace_add("write", lambda *_: self.refresh())
+        self.devkit.trace_add("write", lambda *_: self.refresh())
+        self.show_idle()
+        self.refresh()
+        window.protocol("WM_DELETE_WINDOW", self.close)
+        window.after(80, self.read_events)
+        window.after(16, self.animate)
 
-        self.pack(fill="both", expand=True)
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(7, weight=1)
-        ttk.Label(self, text="FightingNX", style="Title.TLabel").grid(row=0, sticky="w")
-        ttk.Label(self, text="Build for Nintendo Switch from your own Xbox 360 disc dump.",
-                  style="Subtitle.TLabel").grid(row=1, sticky="w", pady=(2, 22))
+    # ---- geometry helpers ---------------------------------------------------------------------------------------
+    def px(self, v):
+        return int(round(v * self.s))
 
-        self.add_folder(2, "Extracted game folder", self.game)
-        self.add_folder(3, "devkitPro installation", self.devkit)
-        self.game.trace_add("write", lambda *_: self.refresh_buttons())
-        self.devkit.trace_add("write", lambda *_: self.refresh_buttons())
+    def P(self, *xy):
+        return [v * self.s for v in xy]
 
-        actions = ttk.Frame(self)
-        actions.grid(row=4, sticky="ew", pady=(11, 0))
-        self.build_button = ttk.Button(actions, text="Build", style="Primary.TButton",
-                                       command=lambda: self.start("build"))
-        self.build_button.pack(side="left")
-        self.open_button = ttk.Button(actions, text="Open SD card folder",
-                                      command=lambda: os.startfile(SD_ROOT / "switch"))
-        self.open_button.pack(side="right")
+    # ---- the arena: crowd and spotlight ---------------------------------------------------------------------------
+    def draw_arena(self):
+        c = self.canvas
+        rng = random.Random(1972)  # the same crowd every time
+        for row in range(14):
+            y = 14 + row * 10
+            for _ in range(70 + row * 6):
+                x = rng.uniform(0, W)
+                r = rng.uniform(1.4, 2.6) + row * 0.06
+                c.create_oval(*self.P(x - r, y - r, x + r, y + r), fill=rng.choice(CROWD), outline="")
+        # Three nested cones from the lights above the ring to its canvas.
+        self.cones = []
+        for k, widen in enumerate((1.0, 0.72, 0.45)):
+            top = 34 * widen + 10
+            pts = self.P(W / 2 - top, 0, W / 2 + top, 0, W / 2 + 330 * widen + 40, 176, W / 2 - 330 * widen - 40, 176)
+            self.cones.append((c.create_polygon(*pts, fill=ARENA, outline=""), (k + 1) / 3))
+        self.clock = c.create_text(*self.P(W / 2, 112), text="", fill=MUTED, font=self.f_clock)
+        self.paint_spot()
 
-        ttk.Label(self, text="The first build takes 30-60 minutes; later ones reuse what is done. When it finishes, "
-                             "copy the SD card folder's contents to the root of your SD card.",
-                  style="Subtitle.TLabel", wraplength=610).grid(row=5, sticky="w", pady=(9, 16))
-        status = ttk.Frame(self)
-        status.grid(row=6, sticky="ew", pady=(0, 7))
-        ttk.Label(status, textvariable=self.status, wraplength=580).pack(side="left", fill="x")
-        self.progress = ttk.Progressbar(status, mode="indeterminate", length=85)
-        self.progress.pack(side="right")
+    def paint_spot(self):
+        for cone, depth in self.cones:
+            self.canvas.itemconfigure(cone, fill=blend(ARENA, SPOT, self.spot * depth))
 
-        log_frame = ttk.Frame(self)
-        log_frame.grid(row=7, sticky="nsew")
-        self.log = tk.Text(log_frame, height=12, wrap="word", font=("Consolas", 10),
-                           bg="#172131", fg="#e4ebf6", borderwidth=0, padx=12, pady=10,
-                           state="disabled", highlightthickness=0)
-        scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
+    # ---- the ring ---------------------------------------------------------------------------------------------------
+    BACK_Y, FRONT_Y = 176, 404
+    BACK_X, FRONT_X = (214, 706), (66, 854)
+    BACK_ROPES = (13, 26, 39)       # rope heights above the canvas at the back posts
+    FRONT_ROPES = (20, 40, 60)      # and at the front posts
+    ROPE_COLOURS = (ROPE_BLUE, ROPE_WHITE, ROPE_RED)  # bottom to top
+
+    def draw_ring(self):
+        c = self.canvas
+        bl, br = (self.BACK_X[0], self.BACK_Y), (self.BACK_X[1], self.BACK_Y)
+        fl, fr = (self.FRONT_X[0], self.FRONT_Y), (self.FRONT_X[1], self.FRONT_Y)
+        # The back ropes first (behind everything), then the canvas.
+        self.back_ropes = [c.create_line(*self.P(bl[0], bl[1] - h, br[0], br[1] - h), fill=col, width=self.px(2))
+                           for h, col in zip(self.BACK_ROPES, self.ROPE_COLOURS)]
+        c.create_polygon(*self.P(*bl, *br, *fr, *fl), fill=MAT, outline=MAT_EDGE, width=self.px(2))
+        c.create_polygon(*self.P(*fl, *fr, fr[0], fr[1] + 26, fl[0], fl[1] + 26), fill=APRON, outline="")
+        # The logo painted on the canvas, and the status written on it.
+        c.create_text(*self.P(W / 2, 214), text="FightingNX", fill=MAT_PAINT, font=self.f_logo)
+        self.headline = c.create_text(*self.P(W / 2, 270), text="", fill=TEXT, font=self.f_round)
+        self.subline = c.create_text(*self.P(W / 2, 292), text="", fill=TEXT, font=self.f_sub, width=self.px(600),
+                                     justify="center", anchor="n")
+        # The side ropes run from the back posts to the front ones; the front ropes cross in front of the canvas.
+        self.side_ropes, self.front_ropes = [], []
+        for hb, hf, col in zip(self.BACK_ROPES, self.FRONT_ROPES, self.ROPE_COLOURS):
+            for back, front in ((bl, fl), (br, fr)):
+                self.side_ropes.append((c.create_line(0, 0, 0, 0, fill=col, width=self.px(2.5), smooth=True),
+                                        back, front, hb, hf))
+            self.front_ropes.append((c.create_line(0, 0, 0, 0, fill=col, width=self.px(3.5), smooth=True), hf))
+        # The posts and their corner pads: red and blue diagonally opposite, the other two neutral (white).
+        for (x, y), height, pad, w in ((bl, 48, ROPE_RED, 7), (br, 48, ROPE_WHITE, 7),
+                                       (fl, 74, ROPE_WHITE, 11), (fr, 74, ROPE_BLUE, 11)):
+            c.create_rectangle(*self.P(x - w / 2, y - height, x + w / 2, y + 6), fill=STEEL, outline="")
+            c.create_rectangle(*self.P(x - w, y - height + 4, x + w, y - 4), fill=pad, outline="")
+        self.place_ropes(0.0)
+
+    def place_ropes(self, bounce):
+        """The ropes with their sag; bounce (pixels) moves their middles, as when a fighter hits them."""
+        c = self.canvas
+        for line, back, front, hb, hf in self.side_ropes:
+            x0, y0 = back[0], back[1] - hb
+            x1, y1 = front[0], front[1] - hf
+            mx, my = (x0 + x1) / 2, (y0 + y1) / 2 + bounce * 0.4
+            c.coords(line, *self.P(x0, y0, mx, my, x1, y1))
+        for line, hf in self.front_ropes:
+            y = self.FRONT_Y - hf
+            c.coords(line, *self.P(self.FRONT_X[0], y, W / 2, y + bounce, self.FRONT_X[1], y))
+        for line, h in zip(self.back_ropes, self.BACK_ROPES):
+            y = self.BACK_Y - h
+            c.coords(line, *self.P(self.BACK_X[0], y, self.BACK_X[1], y))
+
+    # ---- the controls on the apron ---------------------------------------------------------------------------------
+    def draw_controls(self):
+        c = self.canvas
+        self.fields = []
+        y = 452
+        for label, var in (("Your extracted game folder (default.xex, data, databigs)", self.game),
+                           ("devkitPro (the setup installed it here)", self.devkit)):
+            c.create_text(*self.P(66, y), text=label, fill=MUTED, font=self.f_label, anchor="w")
+            entry = tk.Entry(self.window, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
+                             font=self.f_sub, highlightthickness=1, highlightbackground=FIELD_LINE,
+                             highlightcolor=GOLD, disabledbackground=APRON, disabledforeground=MUTED)
+            c.create_window(*self.P(66, y + 26), window=entry, anchor="w", width=self.px(520), height=self.px(32))
+            browse = tk.Button(self.window, text="Browse", command=lambda v=var, l=label: self.browse(v, l),
+                               bg="#1E3352", fg=TEXT, activebackground="#29466F", activeforeground=TEXT,
+                               relief="flat", font=self.f_label, cursor="hand2", bd=0)
+            c.create_window(*self.P(596, y + 26), window=browse, anchor="w", width=self.px(86), height=self.px(32))
+            self.fields += [entry, browse]
+            y += 66
+        # The start button: the belt's gold, drawn on the canvas.
+        x0, y0, x1, y1 = 700, 466, 854, 544
+        self.button = c.create_rectangle(*self.P(x0, y0, x1, y1), fill=GOLD, outline="")
+        self.button_text = c.create_text(*self.P((x0 + x1) / 2, (y0 + y1) / 2), text="Start the build",
+                                         fill=ARENA, font=self.f_button)
+        for item in (self.button, self.button_text):
+            c.tag_bind(item, "<Button-1>", lambda _: self.start())
+            c.tag_bind(item, "<Enter>", lambda _: self.hover(True))
+            c.tag_bind(item, "<Leave>", lambda _: self.hover(False))
+        # The overclock question (the mod menu switches it later).
+        check = tk.Checkbutton(self.window, variable=self.overclock, text="Overclock the Switch while FightingNX runs",
+                               bg=ARENA, fg=TEXT, activebackground=ARENA, activeforeground=TEXT, selectcolor=FIELD,
+                               font=self.f_label, bd=0, highlightthickness=0, cursor="hand2")
+        c.create_window(*self.P(62, 590), window=check, anchor="w")
+        self.fields.append(check)
+        c.create_text(*self.P(86, 602), anchor="nw", fill=MUTED, font=self.f_small, width=self.px(560),
+                      text="Recommended for smooth 60 fps fights. While you play: CPU 1785, GPU 768 and memory "
+                           "1600 MHz, speeds from Nintendo's own clock tables. Switch it any time in the game's mod menu.")
+        # The two links along the bottom.
+        self.log_link = c.create_text(*self.P(66, 646), anchor="w", text="Show the build log", fill=MUTED,
+                                      font=self.f_label)
+        self.sd_link = c.create_text(*self.P(854, 646), anchor="e", text="Open the SD card folder", fill=MUTED,
+                                     font=self.f_label)
+        c.tag_bind(self.log_link, "<Button-1>", lambda _: self.toggle_log())
+        c.tag_bind(self.sd_link, "<Button-1>", lambda _: self.open_sd())
+        for link in (self.log_link, self.sd_link):
+            c.tag_bind(link, "<Enter>", lambda _, l=link: c.config(cursor="hand2"))
+            c.tag_bind(link, "<Leave>", lambda _: c.config(cursor=""))
+
+    def make_log(self):
+        frame = tk.Frame(self.window, bg=APRON)
+        self.log = tk.Text(frame, height=12, wrap="word", font=self.f_log, bg=APRON, fg="#D6DEEA", borderwidth=0,
+                           padx=self.px(14), pady=self.px(10), state="disabled", highlightthickness=0,
+                           insertbackground=TEXT)
+        scroll = tk.Scrollbar(frame, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.log.pack(side="left", fill="both", expand=True)
-        self.refresh_buttons()
-        self.window.protocol("WM_DELETE_WINDOW", self.close)
-        self.after(80, self.read_events)
+        self.log_frame = frame
 
-    def add_folder(self, row, label, value):
-        field = ttk.Frame(self)
-        field.grid(row=row, sticky="ew", pady=(0, 12))
-        field.columnconfigure(0, weight=1)
-        ttk.Label(field, text=label).grid(row=0, column=0, sticky="w", pady=(0, 4))
-        entry = ttk.Entry(field, textvariable=value)
-        entry.grid(row=1, column=0, sticky="ew")
+    # ---- state ------------------------------------------------------------------------------------------------------
+    def ready(self):
+        return not self.busy and bool(self.game.get().strip()) and bool(self.devkit.get().strip())
 
-        def browse():
-            path = filedialog.askdirectory(parent=self.window, title=label)
-            if path:
-                value.set(path)
-
-        button = ttk.Button(field, text="Browse…", command=browse)
-        button.grid(row=1, column=1, padx=(8, 0))
-        self.fields.extend((entry, button))
-
-    def refresh_buttons(self):
-        ready = not self.busy and bool(self.game.get().strip()) and bool(self.devkit.get().strip())
+    def refresh(self):
         for field in self.fields:
             field.configure(state="disabled" if self.busy else "normal")
-        self.build_button.configure(state="normal" if ready else "disabled")
+        on = self.ready()
+        self.canvas.itemconfigure(self.button, fill=GOLD if on else "#33445F")
+        self.canvas.itemconfigure(self.button_text, fill=ARENA if on else "#7A8BA5",
+                                  text="In the ring..." if self.busy else "Start the build")
         staged = (SD_ROOT / "switch/fnc-nx/fnc-nx.nro").is_file()
-        self.open_button.configure(state="normal" if staged and not self.busy else "disabled")
+        self.canvas.itemconfigure(self.sd_link, fill=GOLD if staged and not self.busy else "#4E6280")
+        if not self.busy and self.round < 0:
+            self.show_idle()
+
+    def hover(self, inside):
+        if self.ready():
+            self.canvas.itemconfigure(self.button, fill=GOLD_HOT if inside else GOLD)
+            self.canvas.config(cursor="hand2" if inside else "")
+
+    def say(self, headline, subline, colour=TEXT):
+        self.canvas.itemconfigure(self.headline, text=headline, fill=colour)
+        self.canvas.itemconfigure(self.subline, text=subline)
+
+    def show_idle(self):
+        if self.game.get().strip():
+            self.say("Ready when you are", "The first build takes 30 to 60 minutes. Later builds reuse what is "
+                                           "already done.")
+        else:
+            self.say("Choose your game folder", "Your own Fight Night Champion dump: the folder with default.xex, "
+                                                "data and databigs. Nothing of the game is ever uploaded.")
+
+    def browse(self, var, label):
+        path = filedialog.askdirectory(parent=self.window, title=label)
+        if path:
+            var.set(path)
+
+    def toggle_log(self):
+        self.log_open = not self.log_open
+        if self.log_open:
+            self.log_frame.pack(side="top", fill="both", expand=True)
+            self.window.geometry(f"{self.px(W)}x{self.px(H + LOG_H)}")
+        else:
+            self.log_frame.pack_forget()
+            self.window.geometry(f"{self.px(W)}x{self.px(H)}")
+        self.canvas.itemconfigure(self.log_link, text="Hide the build log" if self.log_open else "Show the build log")
+
+    def open_sd(self):
+        if (SD_ROOT / "switch/fnc-nx/fnc-nx.nro").is_file() and not self.busy:
+            os.startfile(SD_ROOT / "switch")
 
     def append(self, line):
         self.log.configure(state="normal")
@@ -99,28 +347,35 @@ class Installer(ttk.Frame):
         self.log.see("end")
         self.log.configure(state="disabled")
 
-    def start(self, action):
+    # ---- the fight --------------------------------------------------------------------------------------------------
+    def start(self):
+        if not self.ready():
+            return
         game, devkit = Path(self.game.get().strip()), Path(self.devkit.get().strip())
         try:
             validate_game(game)
         except (OSError, ValueError) as error:
-            messagebox.showerror("Check the game folder", str(error), parent=self.window)
+            self.say("Check the game folder", str(error), ROPE_RED)
             return
         self.busy = True
-        self.status.set("Starting the local build…")
-        self.refresh_buttons()
-        self.progress.start(12)
-        threading.Thread(target=self.run, args=(action, game, devkit), daemon=True).start()
+        self.round = 0
+        self.started = time.monotonic()
+        self.say(f"Round 1 of {len(ROUNDS)}", "Getting into the ring...", GOLD)
+        self.refresh()
+        ring_bell(1)
+        self.fade_spot(1.0)
+        threading.Thread(target=self.run, args=(game, devkit), daemon=True).start()
 
-    def run(self, action, game, devkit):
+    def run(self, game, devkit):
         result = 1
         try:
             OUT.mkdir(parents=True, exist_ok=True)
             python = Path(sys.executable)
             if python.name.lower() == "pythonw.exe":
                 python = python.with_name("python.exe")
-            command = [str(python), "-u", str(Path(__file__).with_name("installer_build.py")), action,
-                       "--game", str(game.resolve()), "--devkitpro", str(devkit.resolve())]
+            command = [str(python), "-u", str(Path(__file__).with_name("installer_build.py")), "build",
+                       "--game", str(game.resolve()), "--devkitpro", str(devkit.resolve()),
+                       "--overclock", "on" if self.overclock.get() else "off"]
             with (OUT / "installer.log").open("w", encoding="utf-8") as log:
                 with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       text=True, errors="replace", creationflags=subprocess.CREATE_NO_WINDOW) as process:
@@ -133,6 +388,33 @@ class Installer(ttk.Frame):
             self.events.put(("log", f"{error}\n"))
         self.events.put(("done", result))
 
+    def enter_round(self, stage):
+        if stage == DONE_STAGE:
+            return
+        n = ROUNDS.index(stage) if stage in ROUNDS else max(self.round, 0)
+        self.round = n
+        self.say(f"Round {n + 1} of {len(ROUNDS)}", stage, GOLD)
+        self.rope_kick = time.monotonic()
+
+    def finish(self, code):
+        self.busy = False
+        if code == 0:
+            self.round = len(ROUNDS)
+            self.say("Your Switch build is ready",
+                     "Copy the switch folder to the root of your SD card. For all 4 CPU cores, make the HOME menu "
+                     "icon next: the steps are in the build log.", GOLD)
+            self.append("\nOptional, recommended: a HOME menu icon gives the game all 4 CPU cores.\n"
+                        + FORWARDER_GUIDE.split("\n\n", 1)[1])
+            ring_bell(3)
+            self.rope_kick = time.monotonic()
+        else:
+            last = min(max(self.round, 0), len(ROUNDS) - 1) + 1
+            self.say(f"Stopped in round {last}", "The build log below says why. Start it again: it continues "
+                                                 "from where it stopped.", "#E0485D")
+            if not self.log_open:
+                self.toggle_log()
+        self.refresh()
+
     def read_events(self):
         try:
             for _ in range(200):
@@ -140,44 +422,60 @@ class Installer(ttk.Frame):
                 if kind == "log":
                     self.append(value)
                 elif kind == "stage":
-                    self.status.set(value)
+                    self.append(f"\n== {value}\n")
+                    self.enter_round(value)
                 else:
-                    self.busy = False
-                    self.progress.stop()
-                    if value:
-                        self.status.set(f"Build stopped. The log above says why (also in {OUT / 'installer.log'}).")
-                    else:
-                        self.status.set("Done! Click 'Open SD card folder' and copy its 'switch' folder to the root "
-                                        "of your SD card.")
-                    self.refresh_buttons()
+                    self.finish(value)
         except Empty:
             pass
-        self.after(80, self.read_events)
+        self.window.after(80, self.read_events)
+
+    # ---- motion -----------------------------------------------------------------------------------------------------
+    def fade_spot(self, target):
+        if self.still:
+            self.spot = target
+            self.paint_spot()
+            return
+        start, t0 = self.spot, time.monotonic()
+
+        def step():
+            t = min(1.0, (time.monotonic() - t0) / 0.5)
+            self.spot = start + (target - start) * (1 - (1 - t) ** 3)
+            self.paint_spot()
+            if t < 1.0:
+                self.window.after(16, step)
+        step()
+
+    def animate(self):
+        # The ropes after a hit: a damped swing, about a second.
+        if self.rope_kick is not None and not self.still:
+            t = time.monotonic() - self.rope_kick
+            if t < 1.2:
+                self.place_ropes(9.0 * math.exp(-t * 3.2) * math.sin(t * 2 * math.pi * 2.6))
+            else:
+                self.place_ropes(0.0)
+                self.rope_kick = None
+        # The fight clock while the build runs.
+        if self.busy:
+            seconds = int(time.monotonic() - self.started)
+            self.canvas.itemconfigure(self.clock, text=f"{seconds // 60}:{seconds % 60:02d}")
+        self.window.after(16, self.animate)
 
     def close(self):
         if self.busy:
-            messagebox.showinfo("Build in progress", "The build is still running. Closing now would stop it; "
-                                "you can run it again later and it continues where it stopped.", parent=self.window)
-        else:
-            self.window.destroy()
+            messagebox.showinfo("The build is still running", "Closing now would stop it. You can start it again "
+                                "later: it continues where it stopped.", parent=self.window)
+            return
+        self.window.destroy()
 
 
 def main():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text on scaled screens
+    except (AttributeError, OSError):
+        pass
     window = tk.Tk()
-    window.title("FightingNX Installer")
-    window.minsize(660, 535)
-    window.geometry("740x635")
-    style = ttk.Style(window)
-    style.theme_use("clam")
-    style.configure("TFrame", background="#f3f6fb")
-    style.configure("TLabel", background="#f3f6fb", foreground="#172131", font=("Segoe UI", 10))
-    style.configure("Subtitle.TLabel", foreground="#48576c")
-    style.configure("Title.TLabel", font=("Segoe UI Semibold", 27))
-    style.configure("TButton", font=("Segoe UI", 10), padding=(12, 7))
-    style.configure("Primary.TButton", background="#234986", foreground="white")
-    style.map("Primary.TButton", background=[("disabled", "#dce4f0"), ("active", "#3268b4")],
-              foreground=[("disabled", "#65748a")])
-    Installer(window)
+    RingInstaller(window)
     window.mainloop()
 
 

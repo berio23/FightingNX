@@ -67,6 +67,7 @@ REXCVAR_DEFINE_INT32(banjo_renut_diag_draw_log_s, 0, "Banjo/Renut",
 // fnc-nx (2026-11-21): diagnostics for the fights' broken geometry.
 REXCVAR_DEFINE_BOOL(fnc_diag_skip_vfetch_draws, false, "Banjo/Renut",
                     "Diagnostic: leave out every draw that fetches vertices by address (vfetch bytes > 0)");
+REXCVAR_DECLARE(bool, fnc_crowd);  // fnc-nx (2026-12-01, mod menu): fnc/fnc_hooks.cpp
 REXCVAR_DEFINE_STRING(fnc_diag_skip_vs, "", "Banjo/Renut",
                       "Diagnostic: leave out the draws of these vertex shaders (16-digit hex hashes, any separator)");
 REXCVAR_DEFINE_STRING(banjo_renut_diag_blend_skip_exclude, "", "Banjo/Renut",
@@ -2587,7 +2588,24 @@ void TrackIndices(const IndexKey &key, u32 lo, u32 max_index, bool from16 = fals
   g_stream_cache_bytes += bytes;
 }
 
-bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &g) {
+// fnc-nx (2026-11-29, the fights' missing crowd): the widest index range an indexed draw may use. A range converts
+// every host vertex stream over it, so kMaxDrawVertices bounds the buffers. A vertex shader whose every input is read
+// by address (vfetchBound: from the fetch copies, sized by their fetch constants, not by the range) converts none, and
+// may use any index the hardware takes (24 bits). FNC's crowd needs it: its "indices" pack the spectator's vertex in
+// bits 0-15 and the corner in 16-23 (the shader splits them), so a stand's batch spans up to 0x9A017B; dropped, the
+// stands drew empty (a few small batches made stray blobs).
+u32 MaxDrawVertexRange(const ShaderRecord *vs) {
+  if (!vs || !vs->entry)
+    return kMaxDrawVertices;
+  const ShaderVertexInput *inputs = g_shaderVertexInputs + vs->entry->vertexInputOffset;
+  for (u32 i = 0; i < vs->entry->vertexInputCount; ++i) {
+    if (!(inputs[i].flags & kVertexInputBoundFetch))
+      return kMaxDrawVertices;
+  }
+  return 1u << 24;
+}
+
+bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &g, u32 max_range) {
   const bool expand = call.primitive == kTriangleFan || call.primitive == kQuadList;
   static uint32_t rect_logged = 0;
   if (call.primitive == kRectangleList && !State().rectangle_list_gs && LogLimited(rect_logged, 1))
@@ -2645,8 +2663,13 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
         hi = std::max(hi, index);
       }
     }
-    if (hi - lo >= kMaxDrawVertices)
+    if (hi - lo >= max_range) {
+      static uint32_t range_logged = 0;
+      if (LogLimited(range_logged, 8))
+        RGPU_WARN("[geometry] indexed draw dropped: index range {:X}-{:X} ({} indices, prim {}) exceeds {:X}", lo, hi,
+                  call.count, call.primitive, max_range);
       return false;
+    }
     g.first_vertex = u32(int64_t(call.base_vertex) + lo);
     g.vertex_range = hi - lo + 1;
     max_index = hi - lo;
@@ -4438,6 +4461,18 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
     return false;
   }
+  // fnc-nx (2026-12-01, mod menu): Crowd off: the six crowd instancing vertex shaders' draws are left out before
+  // anything is prepared for them (about 1.4 ms of GPU a fight frame; the frame rate is CPU-bound and does not move).
+  if (!REXCVAR_GET(fnc_crowd)) {
+    switch (vs->hash) {
+      case 0x0187E94958B7C375ull: case 0x35FD9FBB99AC7554ull: case 0x4B78AF153F510D54ull:
+      case 0x72D9AEC5555ED870ull: case 0x98E96E61D6E14A58ull: case 0xF1873B2099944364ull:
+        return false;
+      default:
+        break;
+    }
+  }
+
   // Earlier memexport results reach guest memory before this draw reads them
   // (WaitForExportsLocked may submit the list: before anything is recorded).
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
@@ -4783,7 +4818,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 
   Geometry geometry;
   if (call.tessellation ? !PrepareTessellation(device, call, geometry, sc.tessellation)
-                        : !PrepareGeometry(device, call, geometry)) {
+                        : !PrepareGeometry(device, call, geometry, MaxDrawVertexRange(vs))) {
     return false;
   }
   // The host draws the vertex range in use from vertex 0 (indices rebased to
@@ -4804,6 +4839,22 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       return v.empty() ? 0ull : uint64_t(std::strtoull(v.c_str(), nullptr, 16));
     }();
     g_dump_fetch = want && vs->hash == want;
+  }
+  if (g_dump_fetch) {
+    // fnc-nx crowd diagnosis: the vertex constants the crowd shaders read (c40-c45: two spectators' pairs; c196-c199;
+    // c212; c254) as this draw uploads them.
+    static uint32_t logged_consts = 0;
+    if (logged_consts++ < 12) {
+      auto f = [&](u32 r, u32 c) {
+        const u8 *p = vs_constants.Register(r) + c * 4;
+        const uint32_t bits = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+        float v;
+        std::memcpy(&v, &bits, 4);
+        return v;
+      };
+      for (u32 r : {40u, 41u, 196u, 197u, 198u, 199u, 200u, 203u, 205u, 208u, 211u, 212u, 254u})
+        RGPU_INFO("[fetchdump] vs c{} = ({:.3f} {:.3f} {:.3f} {:.3f})", r, f(r, 0), f(r, 1), f(r, 2), f(r, 3));
+    }
   }
   UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
   if (g_dump_fetch && call.indexed && !call.up_indices) {
