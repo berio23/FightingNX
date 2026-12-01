@@ -30,9 +30,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      # A stalled download used to hang here until the job's 2 h limit (curl had no time limit and printed nothing).
-      # Now a transfer slower than 100 kB/s for 60 s, or longer than 15 min, is aborted and retried, every stage is
-      # timestamped, and the step gives up after 30 min. The unpack itself takes about a minute.
+      # This step used to hang until the job's 2 h limit: the unpack, not the download (7 s). Every stage is
+      # timestamped, a stalled download is aborted and retried, and the step gives up after 30 min.
       - name: LLVM 20.1.8 (the compiler the port is developed with)
         shell: pwsh
         timeout-minutes: 30
@@ -46,7 +45,10 @@ jobs:
           if ((Get-FileHash llvm.tar.xz -Algorithm SHA256).Hash -ne $env:LLVM_SHA256.ToUpper()) { throw "LLVM checksum" }
           Stamp "checksum ok, unpacking"
           New-Item -ItemType Directory C:\llvm | Out-Null
-          tar -xf llvm.tar.xz -C C:\llvm --strip-components=1
+          # Windows' own bsdtar (about a minute), as tools\win\bootstrap.ps1 does. A bare "tar" on the runner is not
+          # that one, and it hung on this archive for 30 min (run 46678154707).
+          Stamp "(bare tar here would be $((Get-Command tar).Source))"
+          & "$env:windir\System32\tar.exe" -xf llvm.tar.xz -C C:\llvm --strip-components=1
           if ($LASTEXITCODE -ne 0) { throw "LLVM unpack failed (tar $LASTEXITCODE)" }
           Remove-Item llvm.tar.xz
           Stamp "unpacked"
