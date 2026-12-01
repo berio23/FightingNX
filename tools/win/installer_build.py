@@ -203,6 +203,11 @@ def install_dxc():
     files = ("bin/x64/dxc.exe", "bin/x64/dxcompiler.dll", "bin/x64/dxil.dll", "lib/x64/dxcompiler.lib")
     if all((folder / name).is_file() for name in files):
         return
+    # With the tools pack: its dxc-bin, copied to where the Switch build's gpu.cmake runs dxc.exe for the host shaders.
+    packed = TOOLS / "dxc-bin" if TOOLS else None
+    if packed and all((packed / name).is_file() for name in files):
+        shutil.copytree(packed, folder, dirs_exist_ok=True)
+        return
     # FIGHTINGNX_DOWNLOADS (tools/win/bootstrap.ps1): a download folder kept across clean-machine tests.
     cached = Path(os.environ["FIGHTINGNX_DOWNLOADS"]) / DXC.rsplit("/", 1)[-1] if os.environ.get("FIGHTINGNX_DOWNLOADS") else None
     with tempfile.TemporaryFile() as archive:
@@ -213,8 +218,8 @@ def install_dxc():
             print("Downloading Microsoft's DirectX Shader Compiler", flush=True)
             # Windows' curl.exe, not urllib: Python's SSL only sees the root certificates Windows already has, and a
             # fresh Windows adds them on first use by its own TLS stack (CERTIFICATE_VERIFY_FAILED on a clean PC).
-            with tempfile.TemporaryDirectory() as folder:
-                part = Path(folder) / "dxc.zip"
+            with tempfile.TemporaryDirectory() as download:
+                part = Path(download) / "dxc.zip"
                 subprocess.run([str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/curl.exe"),
                                 "-fsSL", "--retry", "5", "--connect-timeout", "30", "-o", str(part), DXC], check=True)
                 with part.open("rb") as source:
@@ -316,8 +321,7 @@ def prepare(game, env):
             script("fetch_thirdparty.py", "--source", TOOLS / "rexglue-sdk", env=env)
         else:
             script("fetch_thirdparty.py", env=env)
-    if not TOOLS:
-        install_dxc()
+    install_dxc()  # from the tools pack when there is one, else downloaded
     link_game(game, env)
     stage("Recompiling your game")
     host = OUT / "host"
