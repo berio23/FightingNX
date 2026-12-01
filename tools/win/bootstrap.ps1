@@ -46,9 +46,9 @@ $tools = @{
                sha = '4a92850b6e917da4fd010669b614b55dccf5b0ec333a534cc4be4700dfefdafd'; mb = 40 }
 }
 # The FightingNX tools pack (tools\win\tools_pack.py), a release of this repository built by GitHub Actions.
-$pack = @{ version = '1'; mb = 90
+$pack = @{ version = '1'; mb = 135
            url = 'https://github.com/berio23/FightingNX/releases/download/tools-1/FightingNX-tools-1.zip'
-           sha = '' }  # filled in when the release is published
+           sha = 'b2457192858ba3344e52f88931de3901af6b0c5f384fa6c085178054425c401a' }  # the release tools-1 (GitHub Actions run 46689362498)
 $python = @{ dir = 'python-3.12.10'; url = 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe'
              sha = '67b5635e80ea51072b87941312d00ec8927c4db9ba18938f7ad2d27b328b95fb'; mb = 26 }
 $msys2 = @{ url = 'https://github.com/msys2/msys2-installer/releases/download/2026-11-20/msys2-base-x86_64-20261120.sfx.exe'
