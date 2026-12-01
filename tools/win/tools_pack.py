@@ -91,8 +91,14 @@ def build(out, local_test=False):
     # the installer's fetch_thirdparty.py --source takes the files its checkout does not have yet.
     if not (ROOT / "sdk/thirdparty/glslang/CMakeLists.txt").is_file():
         ib.script("fetch_thirdparty.py", env=env)
-    shutil.copytree(ROOT / "sdk/thirdparty", stage / "rexglue-sdk" / "thirdparty",
-                    ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    # Symbolic links are left out: on GitHub's runner git checks them out as real links (MoltenVK's demos and
+    # include folder, macOS only), which copytree cannot follow; fetch_thirdparty.py skips them the same way.
+    base_ignore = shutil.ignore_patterns(".git", "__pycache__")
+
+    def ignore(folder, names):
+        return set(base_ignore(folder, names)) | {n for n in names if os.path.islink(os.path.join(folder, n))}
+
+    shutil.copytree(ROOT / "sdk/thirdparty", stage / "rexglue-sdk" / "thirdparty", ignore=ignore)
 
     print("== DXC", flush=True)
     ib.install_dxc()
