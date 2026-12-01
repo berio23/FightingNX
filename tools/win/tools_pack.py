@@ -150,7 +150,9 @@ def build(out, local_test=False):
         with zipfile.ZipFile(t / "cmake.zip") as z:
             z.extractall(t)
         shutil.copytree(t / CMAKE[1], stage / "cmake", ignore=shutil.ignore_patterns("doc", "man"))
-        shutil.copy2(t / CMAKE[1] / "doc/cmake-3.31/Copyright.txt", stage / "licenses/CMake-Copyright.txt")
+        # doc/cmake/Copyright.txt in 3.31.6's zip (doc/cmake-<major.minor>/ in some other releases)
+        notice = next(p for p in sorted((t / CMAKE[1] / "doc").glob("*/Copyright.txt")))
+        shutil.copy2(notice, stage / "licenses/CMake-Copyright.txt")
         curl(NINJA, t / "ninja.zip")
         (stage / "ninja").mkdir()
         with zipfile.ZipFile(t / "ninja.zip") as z:
