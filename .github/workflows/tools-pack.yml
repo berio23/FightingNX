@@ -30,29 +30,34 @@ jobs:
         with:
           python-version: "3.12"
 
-      # This step used to hang until the job's 2 h limit: the unpack, not the download (7 s). Every stage is
-      # timestamped, a stalled download is aborted and retried, and the step gives up after 30 min.
-      - name: LLVM 20.1.8 (the compiler the port is developed with)
+      - name: LLVM 20 (the compiler the port is developed with)
         shell: pwsh
         timeout-minutes: 30
         run: |
           function Stamp($what) { Write-Host "$(Get-Date -Format HH:mm:ss) $what" }
-          Stamp "download"
-          curl.exe -fSL --no-progress-meter --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 `
-                   --speed-limit 100000 --speed-time 60 --max-time 900 -o llvm.tar.xz $env:LLVM_URL
-          if ($LASTEXITCODE -ne 0) { throw "LLVM download failed (curl $LASTEXITCODE)" }
-          Stamp "downloaded $([math]::Round((Get-Item llvm.tar.xz).Length / 1MB)) MB"
-          if ((Get-FileHash llvm.tar.xz -Algorithm SHA256).Hash -ne $env:LLVM_SHA256.ToUpper()) { throw "LLVM checksum" }
-          Stamp "checksum ok, unpacking"
-          New-Item -ItemType Directory C:\llvm | Out-Null
-          # Windows' own bsdtar (about a minute), as tools\win\bootstrap.ps1 does. A bare "tar" on the runner is not
-          # that one, and it hung on this archive for 30 min (run 46678154707).
-          Stamp "(bare tar here would be $((Get-Command tar).Source))"
-          & "$env:windir\System32\tar.exe" -xf llvm.tar.xz -C C:\llvm --strip-components=1
-          if ($LASTEXITCODE -ne 0) { throw "LLVM unpack failed (tar $LASTEXITCODE)" }
-          Remove-Item llvm.tar.xz
-          Stamp "unpacked"
-          "SA2_LLVM=C:\llvm" >> $env:GITHUB_ENV
+          # The runner image ships LLVM. The pack holds host tools only (code generator, shader tools), which any
+          # LLVM 20 builds, so that one is used when it is 20.x: unpacking the 4 GB release archive on the runner
+          # took over 30 min (runs 46678154707, 46684461112; about a minute on a desktop PC).
+          $pre = "C:\Program Files\LLVM"
+          $ver = if (Test-Path "$pre\bin\clang.exe") { (& "$pre\bin\clang.exe" --version | Select-Object -First 1) } else { "none" }
+          Stamp "preinstalled LLVM: $ver"
+          if ($ver -match 'clang version 20\.') {
+            "SA2_LLVM=$pre" >> $env:GITHUB_ENV
+          } else {
+            Stamp "download"
+            curl.exe -fSL --no-progress-meter --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 `
+                     --speed-limit 100000 --speed-time 60 --max-time 900 -o llvm.tar.xz $env:LLVM_URL
+            if ($LASTEXITCODE -ne 0) { throw "LLVM download failed (curl $LASTEXITCODE)" }
+            if ((Get-FileHash llvm.tar.xz -Algorithm SHA256).Hash -ne $env:LLVM_SHA256.ToUpper()) { throw "LLVM checksum" }
+            Stamp "checksum ok, unpacking (every 500th file listed)"
+            New-Item -ItemType Directory C:\llvm | Out-Null
+            $n = 0
+            & "$env:windir\System32\tar.exe" -xvf llvm.tar.xz -C C:\llvm --strip-components=1 2>&1 |
+              ForEach-Object { if ((++$n % 500) -eq 0) { Stamp "$n files: $_" } }
+            if ($LASTEXITCODE -ne 0) { throw "LLVM unpack failed (tar $LASTEXITCODE)" }
+            Stamp "unpacked $n files"
+            "SA2_LLVM=C:\llvm" >> $env:GITHUB_ENV
+          }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
                 -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           "SA2_VSDIR=$vs" >> $env:GITHUB_ENV
