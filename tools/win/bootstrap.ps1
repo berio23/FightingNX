@@ -72,7 +72,8 @@ function Get-Pinned($url, $sha, $mb) {
     for ($try = 1; $try -le 3; $try++) {
         Say "Downloading $(Split-Path $file -Leaf) (about $mb MB)$(if ($try -gt 1) { ", try $try" })..."
         Remove-Item "$file.part" -ErrorAction SilentlyContinue
-        & curl.exe -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 -o "$file.part" $url
+        # A transfer that stalls (under 10 kB/s for 2 minutes) is aborted and tried again instead of waiting forever.
+        & curl.exe -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 --speed-limit 10000 --speed-time 120 -o "$file.part" $url
         if ($LASTEXITCODE -eq 0 -and (Get-FileHash "$file.part" -Algorithm SHA256).Hash -eq $sha.ToUpper()) {
             Move-Item -Force "$file.part" $file
             return $file

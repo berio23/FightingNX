@@ -30,13 +30,26 @@ jobs:
         with:
           python-version: "3.12"
 
+      # A stalled download used to hang here until the job's 2 h limit (curl had no time limit and printed nothing).
+      # Now a transfer slower than 100 kB/s for 60 s, or longer than 15 min, is aborted and retried, every stage is
+      # timestamped, and the step gives up after 30 min. The unpack itself takes about a minute.
       - name: LLVM 20.1.8 (the compiler the port is developed with)
         shell: pwsh
+        timeout-minutes: 30
         run: |
-          curl.exe -fsSL --retry 5 -o llvm.tar.xz $env:LLVM_URL
+          function Stamp($what) { Write-Host "$(Get-Date -Format HH:mm:ss) $what" }
+          Stamp "download"
+          curl.exe -fSL --no-progress-meter --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 `
+                   --speed-limit 100000 --speed-time 60 --max-time 900 -o llvm.tar.xz $env:LLVM_URL
+          if ($LASTEXITCODE -ne 0) { throw "LLVM download failed (curl $LASTEXITCODE)" }
+          Stamp "downloaded $([math]::Round((Get-Item llvm.tar.xz).Length / 1MB)) MB"
           if ((Get-FileHash llvm.tar.xz -Algorithm SHA256).Hash -ne $env:LLVM_SHA256.ToUpper()) { throw "LLVM checksum" }
+          Stamp "checksum ok, unpacking"
           New-Item -ItemType Directory C:\llvm | Out-Null
           tar -xf llvm.tar.xz -C C:\llvm --strip-components=1
+          if ($LASTEXITCODE -ne 0) { throw "LLVM unpack failed (tar $LASTEXITCODE)" }
+          Remove-Item llvm.tar.xz
+          Stamp "unpacked"
           "SA2_LLVM=C:\llvm" >> $env:GITHUB_ENV
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
                 -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

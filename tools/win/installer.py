@@ -20,6 +20,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 import tkinter.font as tkfont
 import wave
+import webbrowser
 
 from installer_build import ROOT, OUT, SD_ROOT, FORWARDER_GUIDE, validate_game
 
@@ -40,7 +41,11 @@ MUTED = "#9DB0C9"
 FIELD = "#14243C"
 FIELD_LINE = "#2A3E5E"
 
-W, H = 920, 660          # logical size; drawn at the screen's scale
+AUTHOR = "berio23"
+AUTHOR_URL = "https://github.com/berio23"
+REPO_URL = "https://github.com/berio23/FightingNX"
+
+W, H = 920, 660         # logical size; drawn at the screen's scale
 LOG_H = 230
 
 # The build's stages (installer_build.py, "::stage::" lines) are the rounds; the last line means the fight is won.
@@ -274,7 +279,20 @@ class RingInstaller:
                                      font=self.f_label)
         c.tag_bind(self.log_link, "<Button-1>", lambda _: self.toggle_log())
         c.tag_bind(self.sd_link, "<Button-1>", lambda _: self.open_sd())
-        for link in (self.log_link, self.sd_link):
+        # The credit, between the two links: whose recomp this is, with links to the author and the repository.
+        by = c.create_text(*self.P(W / 2 - 4, 646), anchor="e", text="A recomp by", fill=MUTED, font=self.f_label)
+        author = c.create_text(*self.P(W / 2 + 2, 646), anchor="w", text=AUTHOR, fill=GOLD, font=self.f_label)
+        x_end = c.bbox(author)[2] / self.s
+        dot = c.create_text(*self.P(x_end + 8, 646), anchor="w", text="·", fill=MUTED, font=self.f_label)
+        repo = c.create_text(*self.P(c.bbox(dot)[2] / self.s + 8, 646), anchor="w", text="FightingNX on GitHub",
+                             fill=GOLD, font=self.f_label)
+        # Centre the whole line between the two other links.
+        x0, x1 = c.bbox(by)[0], c.bbox(repo)[2]
+        for item in (by, author, dot, repo):
+            c.move(item, self.px(W / 2) - (x0 + x1) / 2, 0)
+        c.tag_bind(author, "<Button-1>", lambda _: webbrowser.open(AUTHOR_URL))
+        c.tag_bind(repo, "<Button-1>", lambda _: webbrowser.open(REPO_URL))
+        for link in (self.log_link, self.sd_link, author, repo):
             c.tag_bind(link, "<Enter>", lambda _, l=link: c.config(cursor="hand2"))
             c.tag_bind(link, "<Leave>", lambda _: c.config(cursor=""))
 
