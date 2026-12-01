@@ -27,6 +27,55 @@
 #include <simde/x86/sse.h>
 #include <simde/x86/sse4.1.h>
 #include <simde/x86/fma.h>  // fused vmaddfp / vnmsubfp
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
+// fnc-nx (2026-12-01): vmaddfp / vnmsubfp must be fused on every host. simde only fuses where the host has a native
+// FMA path: simde_mm_fmsub_ps is (a*b)-c on anything but x86 FMA3 (so vnmsubfp was unfused on the Switch), and both
+// are unfused on the x86-64-v2 PC build. FNC Reborn (x86-64-v3) fuses both. A double-rounded multiply-add gives an
+// exact 0 where the 360 keeps a tiny residual (0/0 NaNs in animation blending: fighters + ropes vanishing after a
+// headbutt). The generated code calls simde_mm_fmadd_ps / simde_mm_fmsub_ps; the macros below route them here.
+namespace rex::ppc::detail {
+#if !defined(SIMDE_X86_FMA_NATIVE) && !(defined(__aarch64__) || defined(_M_ARM64))
+// x86 without FMA3: a product of two floats is exact in double, so a*b+c in double rounds once there; the final
+// double->float rounding can differ from a true fma only on exact ties, and never turns a residual into 0.
+inline simde__m128 FusedMulAddViaDouble(simde__m128 a, simde__m128 b, simde__m128 c, bool sub) {
+  simde__m128d alo = simde_mm_cvtps_pd(a), blo = simde_mm_cvtps_pd(b), clo = simde_mm_cvtps_pd(c);
+  simde__m128d ahi = simde_mm_cvtps_pd(simde_mm_movehl_ps(a, a)), bhi = simde_mm_cvtps_pd(simde_mm_movehl_ps(b, b)),
+               chi = simde_mm_cvtps_pd(simde_mm_movehl_ps(c, c));
+  simde__m128d lo = sub ? simde_mm_sub_pd(simde_mm_mul_pd(alo, blo), clo) : simde_mm_add_pd(simde_mm_mul_pd(alo, blo), clo);
+  simde__m128d hi = sub ? simde_mm_sub_pd(simde_mm_mul_pd(ahi, bhi), chi) : simde_mm_add_pd(simde_mm_mul_pd(ahi, bhi), chi);
+  return simde_mm_movelh_ps(simde_mm_cvtpd_ps(lo), simde_mm_cvtpd_ps(hi));
+}
+#endif
+
+inline simde__m128 FusedMaddPs(simde__m128 a, simde__m128 b, simde__m128 c) {  // a*b + c, one rounding
+#if defined(SIMDE_X86_FMA_NATIVE)
+  return _mm_fmadd_ps(a, b, c);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  return simde__m128_from_neon_f32(
+      vfmaq_f32(simde__m128_to_neon_f32(c), simde__m128_to_neon_f32(a), simde__m128_to_neon_f32(b)));
+#else
+  return FusedMulAddViaDouble(a, b, c, false);
+#endif
+}
+
+inline simde__m128 FusedMsubPs(simde__m128 a, simde__m128 b, simde__m128 c) {  // a*b - c, one rounding
+#if defined(SIMDE_X86_FMA_NATIVE)
+  return _mm_fmsub_ps(a, b, c);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  // FMLS gives c - a*b (one rounding); the negation is exact.
+  return simde__m128_from_neon_f32(
+      vnegq_f32(vfmsq_f32(simde__m128_to_neon_f32(c), simde__m128_to_neon_f32(a), simde__m128_to_neon_f32(b))));
+#else
+  return FusedMulAddViaDouble(a, b, c, true);
+#endif
+}
+}  // namespace rex::ppc::detail
+
+#define simde_mm_fmadd_ps(a, b, c) ::rex::ppc::detail::FusedMaddPs((a), (b), (c))
+#define simde_mm_fmsub_ps(a, b, c) ::rex::ppc::detail::FusedMsubPs((a), (b), (c))
 
 //=============================================================================
 // Pack/Unpack Constants (NORMPACKED32 - 2:10:10:10 format)
