@@ -91,12 +91,14 @@ def build(out, local_test=False):
     # the installer's fetch_thirdparty.py --source takes the files its checkout does not have yet.
     if not (ROOT / "sdk/thirdparty/glslang/CMakeLists.txt").is_file():
         ib.script("fetch_thirdparty.py", env=env)
-    # Symbolic links are left out: on GitHub's runner git checks them out as real links (MoltenVK's demos and
-    # include folder, macOS only), which copytree cannot follow; fetch_thirdparty.py skips them the same way.
+    # Symbolic links are copied as what they point to; only broken ones are left out (on GitHub's runner git checks
+    # MoltenVK's macOS-only links out as real links to folders that are not there, which copytree fails on). Leaving
+    # out every link lost libmspack's cabextract/mspack (a link to libmspack/mspack) from tools pack 1.
     base_ignore = shutil.ignore_patterns(".git", "__pycache__")
 
     def ignore(folder, names):
-        return set(base_ignore(folder, names)) | {n for n in names if os.path.islink(os.path.join(folder, n))}
+        broken = {n for n in names if os.path.islink(os.path.join(folder, n)) and not os.path.exists(os.path.join(folder, n))}
+        return set(base_ignore(folder, names)) | broken
 
     shutil.copytree(ROOT / "sdk/thirdparty", stage / "rexglue-sdk" / "thirdparty", ignore=ignore)
 
