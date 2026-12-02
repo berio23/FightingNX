@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import installer_build as ib  # noqa: E402
 
-VERSION = "1"
+VERSION = "2"  # 2: symbolic links in the third-party copy are kept (1 lost libmspack's cabextract/mspack)
 CMAKE = ("https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip",
          "cmake-3.31.6-windows-x86_64")
 NINJA = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip"
