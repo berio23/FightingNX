@@ -33,7 +33,7 @@ $build = if ($BuildDir) { $BuildDir } else { Join-Path $root 'out\nx' }
 $glslang = Join-Path $root 'out\glslang\StandAlone\glslangValidator.exe'  # host tool: SPIR-V is portable
 if ($Reconfigure -or -not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {
     & cmake -S (Join-Path $root 'app') -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release `
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" `
         "-DCMAKE_TOOLCHAIN_FILE=$root\tools\switch\cmake\switch-devkitA64.cmake" `
         "-DREXGLUE_SWITCH_NVK_SDK=$nvk" "-DSA2_GLSLANG_VALIDATOR=$glslang" "-DDEVKITPRO=$devkitpro" `
         "-DCMAKE_MAKE_PROGRAM=$((Get-Command ninja).Source)" `
