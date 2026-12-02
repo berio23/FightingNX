@@ -4,6 +4,7 @@ $results = 'C:\stage\results'
 $log = Join-Path $results 'console.log'
 $desk = Join-Path $env:USERPROFILE 'Desktop\FightingNX'
 $env:FIGHTINGNX_DOWNLOADS = 'C:\stage\downloads'
+$env:FIGHTINGNX_NO_UPDATE = '1'  # test the copy under test, not whatever main is now
 if (Test-Path (Join-Path $results 'pack.txt')) {  # run_sandbox_test.ps1 -ToolsPack: install from that zip
     $env:FIGHTINGNX_TOOLS_PACK = Join-Path 'C:\stage\pack' (Get-Content (Join-Path $results 'pack.txt')).Trim()
 }

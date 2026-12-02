@@ -52,6 +52,8 @@ Atmosphère and about 8 GB free on its SD card.
    download: the **FightingNX tools pack** (one download of about 170 MB, the prebuilt Windows tools, made by this
    repository's GitHub Actions; nothing of the game in it), **Python**, and **devkitPro** (the Switch compiler, from
    devkitPro's own servers). No administrator rights, no Visual Studio.
+   Each time, it first checks that this copy is the latest version and, if not, updates itself and starts again
+   (so a copy downloaded weeks ago is fine).
 3. **Choose your game folder, leave Overclock ticked, and start the build.** The first one takes 30 to 60 minutes;
    if it stops, start it again and it continues from there.
 4. **Copy the `switch` folder to the root of your SD card** (*Open the SD card folder* in the installer).

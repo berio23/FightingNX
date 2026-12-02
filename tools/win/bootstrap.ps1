@@ -112,7 +112,122 @@ function Invoke-Msys($command) {
     return $LASTEXITCODE
 }
 
+# ---- self-update ---------------------------------------------------------------------------------------------------
+# Before anything else, setup makes sure it is the latest version of this repository (an old copy can fail on problems
+# that are long fixed), then starts again from the new copy:
+#   - a ZIP from GitHub knows its commit from tools\win\version.txt (GitHub fills it in: export-subst, .gitattributes).
+#     If main has moved on, the ZIP of the new commit is unpacked over this folder and the files main removed since are
+#     removed here too. Nothing else in the folder is touched (the build output, the game files).
+#   - a git checkout on main without local changes is fast-forwarded with git pull; any other checkout is left alone.
+# No connection or no GitHub: setup goes on with this copy. FIGHTINGNX_NO_UPDATE=1 turns this off (tests, developers).
+$repo = 'berio23/FightingNX'
+
+function Restart-Setup {
+    $again = @()
+    if ($CheckOnly) { $again += '-CheckOnly' }
+    if ($FromSource) { $again += '-FromSource' }
+    if ($Game) { $again += '-Game', $Game }
+    $env:FIGHTINGNX_UPDATED = '1'  # the new copy does not check again
+    Write-Host ""
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tools\win\bootstrap.ps1') @again
+    exit $LASTEXITCODE
+}
+
+function Update-Setup {
+    # Windows PowerShell turns a native tool's stderr into a stopping error under 'Stop'; failures here are checked.
+    $ErrorActionPreference = 'Continue'
+    if (Test-Path (Join-Path $root '.git')) {
+        if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) { return }
+        $branch = & git -C $root rev-parse --abbrev-ref HEAD 2>$null
+        if ($branch -ne 'main' -or (& git -C $root status --porcelain --untracked-files=no 2>$null)) { return }
+        $before = & git -C $root rev-parse HEAD 2>$null
+        & git -C $root pull --ff-only --quiet origin main 2>&1 | Out-Host
+        if ($LASTEXITCODE -ne 0) { Say "Could not update this git checkout; going on with it as it is."; return }
+        if ((& git -C $root rev-parse HEAD 2>$null) -ne $before) { Say "Updated to the latest version; starting again."; Restart-Setup }
+        Say "This is the latest version."
+        return
+    }
+    $versionFile = Join-Path $root 'tools\win\version.txt'
+    $here = if (Test-Path $versionFile) { (Get-Content $versionFile -Raw).Trim() } else { '' }
+    if ($here -notmatch '^[0-9a-f]{40}$') { return }  # not a GitHub download (a copied checkout): nothing to compare
+    $api = "https://api.github.com/repos/$repo"
+    $latest = & curl.exe -fsSL --connect-timeout 15 --max-time 30 -H 'Accept: application/vnd.github.sha' "$api/commits/main" 2>$null
+    if ($LASTEXITCODE -ne 0 -or "$latest" -notmatch '^[0-9a-f]{40}$') {
+        Say "Could not check for a newer version (no connection?); going on with this one."
+        return
+    }
+    $latest = "$latest".Trim()
+    if ($latest -eq $here) { Say "This is the latest version."; return }
+    if ($CheckOnly) { Say "A newer version is out: run setup without -CheckOnly to update."; return }
+    Say "A newer version is out ($($latest.Substring(0, 7)); this copy is $($here.Substring(0, 7))). Updating..."
+
+    # The files main removed or renamed since this copy, so the update does not leave stale ones behind.
+    # (If GitHub cannot say, e.g. this copy's commit is no longer on GitHub, the update still goes on without that.)
+    $gone = @()
+    $complete = $false
+    $json = & curl.exe -fsSL --connect-timeout 15 --max-time 120 "$api/compare/$here...$latest" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        try {
+            Add-Type -AssemblyName System.Web.Extensions
+            $reader = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $reader.MaxJsonLength = [int]::MaxValue  # ConvertFrom-Json in Windows PowerShell stops at 2 MB
+            $compare = $reader.DeserializeObject(($json -join "`n"))
+            $files = if ($compare.ContainsKey('files')) { @($compare['files']) } else { @() }
+            $gone = @(foreach ($f in $files) {
+                if ($f['status'] -eq 'removed') { $f['filename'] }
+                if ($f.ContainsKey('previous_filename')) { $f['previous_filename'] }
+            })
+            $complete = $files.Count -lt 300  # GitHub lists at most 300 changed files
+        } catch { $gone = @() }
+    }
+
+    New-Item -ItemType Directory -Force $downloads | Out-Null
+    $zip = Join-Path $downloads "FightingNX-$latest.zip"
+    Say "Downloading it..."
+    & curl.exe -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 --speed-limit 10000 --speed-time 120 -o $zip `
+        "https://github.com/$repo/archive/$latest.zip"
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item $zip -ErrorAction SilentlyContinue
+        Say "Could not download the new version; going on with this one."
+        return
+    }
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try { $archive = [System.IO.Compression.ZipFile]::OpenRead($zip) }
+    catch { Remove-Item $zip -ErrorAction SilentlyContinue; Say "The download is damaged; going on with this version."; return }
+    # Straight into this folder, without the archive's top folder (FightingNX-<commit>): no temporary copy whose
+    # longer paths could pass Windows' 260-character limit.
+    try {
+        $prefix = ($archive.Entries[0].FullName -split '/')[0] + '/'
+        if (-not ($archive.Entries | Where-Object { $_.FullName -eq "${prefix}tools/win/bootstrap.ps1" })) {
+            Say "The download is not a FightingNX copy; going on with this version."
+            return
+        }
+        Say "Unpacking it over $root ..."
+        foreach ($entry in $archive.Entries) {
+            if (-not $entry.FullName.StartsWith($prefix) -or $entry.FullName.EndsWith('/')) { continue }
+            $rel = $entry.FullName.Substring($prefix.Length)
+            if ($rel -match '(^|/)\.\.(/|$)') { continue }
+            $dest = Join-Path $root ($rel -replace '/', '\')
+            New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
+        }
+    } catch {
+        Fail "The update stopped halfway ($($_.Exception.Message)). Download the repository again (Code, Download ZIP) and run the new copy."
+    } finally { $archive.Dispose() }
+    foreach ($rel in $gone) {
+        if ($rel -match '(^|/)\.\.(/|$)') { continue }
+        $old = Join-Path $root ($rel -replace '/', '\')
+        if (Test-Path $old -PathType Leaf) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not $complete) { Say "(Many files changed: some that main removed may still be here; they do no harm to setup.)" }
+    Remove-Item $zip -ErrorAction SilentlyContinue
+    Say "Updated to the latest version; starting again."
+    Restart-Setup
+}
+
 Write-Host "FightingNX setup: checking the tools the build needs." -ForegroundColor White
+if (-not $env:FIGHTINGNX_NO_UPDATE -and -not $env:FIGHTINGNX_UPDATED) { Update-Setup }
 if ($FromSource) { Write-Host "  (-FromSource: the Windows tools are built from source)" }
 Write-Host "  Tools folder: $tc"
 New-Item -ItemType Directory -Force $tc | Out-Null

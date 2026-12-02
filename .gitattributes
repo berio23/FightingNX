@@ -4,3 +4,5 @@
 *.jpg binary
 *.png binary
 *.gcda binary
+# GitHub fills in the commit of a ZIP download (tools/win/bootstrap.ps1 compares it with main to update itself).
+tools/win/version.txt export-subst
