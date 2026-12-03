@@ -618,9 +618,14 @@ def package(game, nro, overclock=None):
             copied = Path(temporary) / "game_root"
             shutil.copytree(game, copied)
             copied.rename(game_dest)
+    # Always write the current config: keeping an older one left players on settings later releases changed (no
+    # fnc_sim_priority, simulation_rate 43), and the game ran slow (issue #7). The game never writes this file:
+    # the mod menu's and installer's choices live in FNCReborn.toml. An edited one is kept as fnc-nx.toml.old.
     config = dest / "fnc-nx.toml"
-    if not config.exists():
-        shutil.copyfile(ROOT / "app/fnc-nx-switch.toml", config)
+    shipped = ROOT / "app/fnc-nx-switch.toml"
+    if config.exists() and config.read_bytes() != shipped.read_bytes():
+        config.replace(dest / "fnc-nx.toml.old")
+    shutil.copyfile(shipped, config)
     if overclock is not None:
         save_setting(dest / "FNCReborn.toml", "fnc_overclock", "true" if overclock else "false")
     staged = dest / "fnc-nx.nro.tmp"
