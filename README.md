@@ -43,6 +43,26 @@ depends on the pair the game picks for the fight), and a few heavy scenes drop t
 
 ## Install
 
+### Video guide
+
+The whole install in 4 minutes, from the download to the HOME menu icon for all 4 CPU cores, with chapters for
+every step.
+
+<table>
+<tr>
+<td align="center" width="50%">
+<a href="https://youtu.be/_yU0iAix2l4"><img src="https://img.youtube.com/vi/_yU0iAix2l4/maxresdefault.jpg" alt="FightingNX install guide in English (YouTube)"></a>
+<br><b><a href="https://youtu.be/_yU0iAix2l4">▶ English</a></b>
+</td>
+<td align="center" width="50%">
+<a href="https://youtu.be/DEzJ1DqQqhU"><img src="https://img.youtube.com/vi/DEzJ1DqQqhU/maxresdefault.jpg" alt="Гайд по установке FightingNX на русском (YouTube)"></a>
+<br><b><a href="https://youtu.be/DEzJ1DqQqhU">▶ Русский</a></b>
+</td>
+</tr>
+</table>
+
+### Step by step
+
 **You need** a Windows 10 or 11 PC (64-bit, about 40 GB free), your Fight Night Champion dump (the extracted disc
 folder with `default.xex`, `data` and `databigs`: media ID `2DC50868`, version `0.0.0.3`), and a Switch with
 Atmosphère and about 8 GB free on its SD card.
