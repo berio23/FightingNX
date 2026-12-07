@@ -87,6 +87,10 @@ REXCVAR_DEFINE_STRING(input_record, "", "Input",
                       "Record pad 1 to this file (e.g. sdmc:/switch/masseffect-nx/route.tsv) between two MINUS presses");
 REXCVAR_DEFINE_STRING(input_play, "", "Input",
                       "Play this recorded file (input_record) back as pad 1, starting at the next MINUS press");
+REXCVAR_DEFINE_BOOL(input_switch_ab_shortcut, false, "Input",
+                    "Allow L+R+ZL to toggle the Switch GPU A/B profiler lap");
+REXCVAR_DEFINE_BOOL(input_switch_controller_applet_shortcut, true, "Input",
+                    "Allow L+R+ZR to open the Switch controller applet");
 
 namespace rex::ui {
 // rex/ui/overlay/debug_overlay.h (not included here because it pulls in ImGui).
@@ -712,7 +716,7 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
    * above because that one translates buttons into keys and this is not a key.
    */
   const uint64_t kBitAb = uint64_t(1) << 8;
-  const bool ab_now = modifier && (held & HidNpadButton_ZL) != 0;
+  const bool ab_now = REXCVAR_GET(input_switch_ab_shortcut) && modifier && (held & HidNpadButton_ZL) != 0;
   const bool ab_before = (slot.menu_shortcuts & kBitAb) != 0;
   if (ab_now && !ab_before) {
     RexSwitchPerfToggleAb();
@@ -727,7 +731,8 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
    * player closes it).
    */
   const uint64_t kBitApplet = uint64_t(1) << 9;
-  const bool applet_now = modifier && (held & HidNpadButton_ZR) != 0;
+  const bool applet_now =
+      REXCVAR_GET(input_switch_controller_applet_shortcut) && modifier && (held & HidNpadButton_ZR) != 0;
   const bool applet_before = (slot.menu_shortcuts & kBitApplet) != 0;
   if (applet_now && !applet_before) {
     REXLOG_INFO("menu shortcut: controllers");
