@@ -1,10 +1,6 @@
 // Downloadable content (see sa2_dlc.h).
 //
-// SA2's only DLC is "Sonic Adventure 2: Battle" (content type 0x00000002, marketplace content; package file
-// SonicAdventure2Battle). Copy your own package into dlc/ next to the executable: on the next start it is extracted
-// into the content store (user data folder, 0000000000000000/58411202/00000002/<package>/) with its .header, and the
-// game's DLCCheckProcess thread finds it through XamContentCreateEnumerator. Packages already in the store are
-// skipped.
+// Packages placed in dlc/ next to the executable are imported into the current title's content store.
 
 #include "sa2_dlc.h"
 
@@ -22,7 +18,7 @@
 #include <rex/system/xam/content_device.h>
 #include <rex/system/xam/content_manager.h>
 
-REXCVAR_DEFINE_STRING(sa2_dlc_dir, "", "SA2",
+REXCVAR_DEFINE_STRING(fnc_dlc_dir, "", "Game",
                       "Folder with Xbox 360 DLC packages to install at startup (empty = dlc/ next to the executable)");
 
 namespace sa2::dlc {
@@ -49,8 +45,7 @@ void InstallPackages(rex::Runtime* runtime) {
   if (!content) {
     return;
   }
-  std::string dir = REXCVAR_GET(sa2_dlc_dir);
-  std::erase(dir, '"');  // string cvars can come back quoted
+  const std::string dir = REXCVAR_GET(fnc_dlc_dir);
   const std::filesystem::path folder =
       dir.empty() ? rex::filesystem::GetExecutableFolder() / "dlc" : std::filesystem::path(dir);
   std::error_code ec;

@@ -10,6 +10,7 @@
  */
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <queue>
 #include <string>
@@ -382,14 +383,14 @@ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid, XCONTENT_AGGREGAT
   if (!file) {
     return X_ERROR_FILE_NOT_FOUND;
   }
-  fwrite(&data, 1, sizeof(XCONTENT_AGGREGATE_DATA), file);
+  bool written = fwrite(&data, 1, sizeof(data), file) == sizeof(data);
   if (license_mask != 0) {
-    fwrite(&license_mask, 1, sizeof(license_mask), file);
+    written = fwrite(&license_mask, 1, sizeof(license_mask), file) == sizeof(license_mask) && written;
   }
-  const bool ok = fclose(file) == 0;
+  const bool ok = fclose(file) == 0 && written;
   REXSYS_INFO("[save] header of '{}' {} in {}", data.file_name(),
-              ok ? "written" : "FAILED on close", rex::path_to_utf8(header_path));
-  return X_ERROR_SUCCESS;
+              ok ? "written" : "FAILED", rex::path_to_utf8(header_path));
+  return ok ? X_ERROR_SUCCESS : X_ERROR_ACCESS_DENIED;
 }
 
 X_RESULT ContentManager::ReadContentHeaderFile(const std::string_view file_name, uint64_t xuid,
@@ -709,7 +710,18 @@ void ContentManager::CloseOpenedFilesFromContent(const std::string_view root_nam
 
 static X_RESULT ExtractEntry(rex::filesystem::Entry* entry,
                              const std::filesystem::path& base_path) {
-  auto dest_path = base_path / rex::to_path(rex::string::utf8_fix_path_separators(entry->path()));
+  const auto path_text = rex::string::utf8_fix_path_separators(entry->path());
+  const auto relative = rex::to_path(path_text);
+  if (relative.has_root_path() || path_text.find(':') != std::string::npos) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  for (const auto& component : relative) {
+    const auto name = rex::path_to_utf8(component);
+    if (!name.empty() && (name.back() == '.' || name.back() == ' ')) {
+      return X_ERROR_INVALID_PARAMETER;
+    }
+  }
+  const auto dest_path = base_path / relative;
 
   if (entry->attributes() & rex::filesystem::kFileAttributeDirectory) {
     std::error_code ec;
@@ -744,23 +756,30 @@ static X_RESULT ExtractEntry(rex::filesystem::Entry* entry,
   while (remaining > 0) {
     size_t bytes_read = 0;
     size_t to_read = std::min(remaining, kBufferSize);
-    in_file->ReadSync(std::span<uint8_t>(buffer.get(), to_read), offset, &bytes_read);
-    if (bytes_read == 0) {
+    const auto read_status = in_file->ReadSync(std::span<uint8_t>(buffer.get(), to_read), offset, &bytes_read);
+    if (read_status != X_STATUS_SUCCESS || bytes_read == 0 || bytes_read > to_read ||
+        fwrite(buffer.get(), 1, bytes_read, out_file) != bytes_read) {
       break;
     }
-    fwrite(buffer.get(), 1, bytes_read, out_file);
     offset += bytes_read;
     remaining -= bytes_read;
   }
 
-  fclose(out_file);
+  const bool ok = fclose(out_file) == 0 && remaining == 0;
   in_file->Destroy();
-  return X_ERROR_SUCCESS;
+  return ok ? X_ERROR_SUCCESS : X_ERROR_ACCESS_DENIED;
 }
 
 X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_path) {
   if (!std::filesystem::exists(package_path)) {
     return X_ERROR_FILE_NOT_FOUND;
+  }
+  const auto header = rex::filesystem::StfsContainerDevice::ReadPackageHeader(package_path);
+  const uint32_t title = kernel_state_->title_id();
+  if (!header || header->metadata.volume_type != rex::filesystem::XContentVolumeType::kStfs ||
+      header->metadata.content_type != XContentType::kMarketplaceContent ||
+      header->metadata.execution_info.title_id != title) {
+    return X_ERROR_INVALID_PARAMETER;
   }
 
   // Mount the STFS package as a virtual filesystem device
@@ -776,9 +795,12 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
   XCONTENT_AGGREGATE_DATA content_data;
   content_data.device_id = static_cast<uint32_t>(DummyDeviceId::HDD);
   content_data.content_type = XContentType::kMarketplaceContent;
-  content_data.title_id = kernel_state_->title_id();
+  content_data.title_id = title;
   content_data.xuid = 0;
   content_data.set_file_name(file_name);
+  if (content_data.file_name() != file_name) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
 
   // Read display name from STFS metadata
   auto display_name = device->header().metadata.display_name(rex::system::XLanguage::kEnglish);
@@ -788,14 +810,28 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
     content_data.set_display_name(rex::path_to_utf16(package_path.filename()));
   }
 
-  auto install_path = ResolvePackagePath(0, content_data);
-
-  // Create destination directory
+  const auto install_path = ResolvePackagePath(0, content_data);
   std::error_code ec;
-  std::filesystem::create_directories(install_path, ec);
+  if (std::filesystem::exists(install_path, ec)) {
+    return X_ERROR_ALREADY_EXISTS;
+  }
+  std::filesystem::create_directories(install_path.parent_path(), ec);
   if (ec) {
     return X_ERROR_ACCESS_DENIED;
   }
+  // Keep incomplete extractions outside the directory the game enumerates.
+  const auto staging_path = install_path.parent_path().parent_path() / fmt::format(
+      ".dlc-import-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+  if (!std::filesystem::create_directory(staging_path, ec)) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  struct RemoveStagingDirectory {
+    const std::filesystem::path& path;
+    ~RemoveStagingDirectory() {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  } cleanup{staging_path};
 
   // Extract all files breadth-first
   auto* root = device->ResolvePath("");
@@ -814,7 +850,7 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
       queue.push(child.get());
     }
 
-    auto result = ExtractEntry(entry, install_path);
+    auto result = ExtractEntry(entry, staging_path);
     if (result != X_ERROR_SUCCESS) {
       return result;
     }
@@ -828,8 +864,19 @@ X_RESULT ContentManager::InstallContent(const std::filesystem::path& package_pat
     }
   }
 
-  // Write .header file
-  return WriteContentHeaderFile(0, content_data, license_mask);
+  const auto result = WriteContentHeaderFile(0, content_data, license_mask);
+  if (result != X_ERROR_SUCCESS) {
+    return result;
+  }
+  std::filesystem::rename(staging_path, install_path, ec);
+  if (ec) {
+    std::error_code remove_ec;
+    std::filesystem::remove(
+        ResolvePackageHeaderPath(content_data.file_name(), 0, title, XContentType::kMarketplaceContent),
+        remove_ec);
+    return X_ERROR_ACCESS_DENIED;
+  }
+  return X_ERROR_SUCCESS;
 }
 
 }  // namespace xam

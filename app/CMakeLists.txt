@@ -61,6 +61,7 @@ set(SA2_SOURCES
     src/fnc/fnc_settings_menu.cpp
     src/fnc/fnc_fps_overlay.cpp
     src/fnc/fnc_mod_menu.cpp
+    src/sa2_dlc.cpp
     src/fnc/fnc_sampler.cpp
     # Video recordings of the game image for testing (cvar sa2_video_s; tools/make_video.sh makes the MP4).
     src/sa2_capture.cpp

@@ -27,6 +27,7 @@
 #include "cpu/sa2_enhancements.h"
 #include "profiler/sa2_cpu_profile_pc.h"
 #include "sa2_capture.h"
+#include "sa2_dlc.h"
 #include "sa2_pgo.h"
 
 #if defined(_WIN32)
@@ -179,6 +180,7 @@ class FncApp : public rex::ReXApp {
 #endif
 
   void OnPostSetup() override {
+    sa2::dlc::InstallPackages(runtime());
 #if REX_PLATFORM_SWITCH
     rex::ui::SetSwitchAutoExitBusyCheck(&sa2::capture::IsActive);
 #endif

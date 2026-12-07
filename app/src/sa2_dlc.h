@@ -9,7 +9,7 @@ class Runtime;
 
 namespace sa2::dlc {
 
-// Installs every package in <exe folder>/dlc (or the folder in sa2_dlc_dir) that is not installed yet.
+// Installs marketplace packages for the running title from <exe folder>/dlc or fnc_dlc_dir.
 void InstallPackages(rex::Runtime* runtime);
 
 }  // namespace sa2::dlc
