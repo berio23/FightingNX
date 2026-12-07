@@ -122,8 +122,10 @@ namespace plume {
         memset(ssboBoundStages, 0, sizeof(ssboBoundStages));
         framebuffer = nullptr;
         viewportCount = scissorCount = 0;
+        viewportFlippedMask = 0;
         indexAddress = 0;
         boundIndexFormat = DkIdxFormat_Uint16;
+        boundVtxValid = 0;
         boundTexCount[0] = boundTexCount[1] = boundTexCount[2] = 0;
         sharedBase = 0;
         sharedSize = 0;
@@ -653,13 +655,23 @@ namespace plume {
         (void)inputSlots;
         DkBufExtents extents[16];
         const uint32_t count = std::min<uint32_t>(viewCount, 16 - std::min<uint32_t>(startSlot, 16));
+        bool same = count > 0;
         for (uint32_t i = 0; i < count; i++) {
             const Deko3DBuffer *b = static_cast<const Deko3DBuffer *>(views[i].buffer.ref);
             extents[i] = (b && b->block) ? DkBufExtents{b->gpu + views[i].buffer.offset, std::max<uint32_t>(views[i].size, 4)}
                                          : DkBufExtents{device->zeroAddr, Deko3DDevice::ZeroSize};
+            const uint32_t slot = startSlot + i;
+            same = same && ((boundVtxValid >> slot) & 1u) &&
+                   boundVtxBuffers[slot].addr == extents[i].addr && boundVtxBuffers[slot].size == extents[i].size;
         }
-        if (count)
+        if (count && !same) {
+            for (uint32_t i = 0; i < count; i++) {
+                const uint32_t slot = startSlot + i;
+                boundVtxBuffers[slot] = extents[i];
+                boundVtxValid |= 1u << slot;
+            }
             dkCmdBufBindVtxBuffers(cmd, startSlot, extents, count);
+        }
     }
 
     // ViewportTransform registers (method 0x280 + 8 * viewport): ScaleY at +1, TranslateY at +4.
@@ -671,10 +683,11 @@ namespace plume {
 
     void Deko3DCommandList::setViewports(const RenderViewport *vps, uint32_t count) {
         count = std::min<uint32_t>(count, 16);
-        bool flipped = false;
+        DkViewport next[16];
+        uint32_t flippedMask = 0;
         for (uint32_t i = 0; i < count; i++) {
             const RenderViewport &v = vps[i];
-            DkViewport &d = viewports[i];
+            DkViewport &d = next[i];
             // A negative height is a flipped viewport (D3D's and Vulkan's); deko3d derives its clip rectangle from the
             // height, so it gets the positive one and the transform's y is written after (below).
             d.x = v.x;
@@ -683,13 +696,20 @@ namespace plume {
             d.height = std::fabs(v.height);
             d.near = v.minDepth;
             d.far = v.maxDepth;
-            flipped = flipped || v.height < 0.0f;
+            if (v.height < 0.0f)
+                flippedMask |= 1u << i;
         }
+        if (count == viewportCount && flippedMask == viewportFlippedMask &&
+            (count == 0 || memcmp(next, viewports, count * sizeof(DkViewport)) == 0))
+            return;
+        if (count > 0)
+            memcpy(viewports, next, count * sizeof(DkViewport));
         viewportCount = count;
+        viewportFlippedMask = flippedMask;
         dkCmdBufSetViewports(cmd, 0, viewports, count);
-        if (flipped) {
+        if (flippedMask) {
             for (uint32_t i = 0; i < count; i++) {
-                if (vps[i].height >= 0.0f)
+                if (!(flippedMask & (1u << i)))
                     continue;
                 // deko3d's transform with the upper-left origin: scaleY = -h/2, translateY = y + h/2 (y and h of the
                 // positive viewport). The flipped one mirrors it: +h/2 around the same centre.
@@ -702,14 +722,19 @@ namespace plume {
 
     void Deko3DCommandList::setScissors(const RenderRect *rects, uint32_t count) {
         count = std::min<uint32_t>(count, 16);
+        DkScissor next[16];
         for (uint32_t i = 0; i < count; i++) {
             const RenderRect &r = rects[i];
-            DkScissor &s = scissors[i];
+            DkScissor &s = next[i];
             s.x = uint32_t(std::max(r.left, 0));
             s.y = uint32_t(std::max(r.top, 0));
             s.width = uint32_t(std::max(r.right - std::max(r.left, 0), 0));
             s.height = uint32_t(std::max(r.bottom - std::max(r.top, 0), 0));
         }
+        if (count == scissorCount && (count == 0 || memcmp(next, scissors, count * sizeof(DkScissor)) == 0))
+            return;
+        if (count > 0)
+            memcpy(scissors, next, count * sizeof(DkScissor));
         scissorCount = count;
         dkCmdBufSetScissors(cmd, 0, scissors, count);
     }

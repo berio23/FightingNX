@@ -66,6 +66,9 @@ using namespace renut::gpu;
 
 #if RENUT_GAME_FNC
 void FncCheckLateConstantsAtSwap();  // fnc-nx crowd diagnosis: hooks/draw.cpp
+#if REX_PLATFORM_SWITCH
+REXCVAR_DECLARE(double, fnc_frame_rate);
+#endif
 #endif
 
 // sa2-nx: frames the game has presented (src/sa2_d3d_trace.cpp; the test recorder waits on it).
@@ -950,8 +953,14 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
 #if RENUT_GAME_FNC
   FncCheckLateConstantsAtSwap();  // fnc-nx crowd diagnosis (fnc_diag_late_constants; hooks/draw.cpp)
 #endif
-  // sa2-nx: the console's vertical blank paced SA2's frames (its game speed follows them): sa2_renut_pacing.cpp.
-  sa2::renut::PaceSwap(device_va);
+#if RENUT_GAME_FNC && REX_PLATFORM_SWITCH
+  // At 30 fps the finished frame can already make its refresh with the existing pacing order.
+  const bool pace_after_present = REXCVAR_GET(fnc_frame_rate) >= 60.0;
+#else
+  constexpr bool pace_after_present = false;
+#endif
+  if (!pace_after_present)
+    sa2::renut::PaceSwap(device_va);
   // sa2-nx: SA2's game frame count (src/sa2_d3d_trace.cpp: the flip, which only the GPU's vblank interrupt reaches).
   const uint64_t game_frame = g_sa2_game_frames.fetch_add(1, std::memory_order_relaxed) + 1;
   // sa2-nx (1.0.3.1): the PC's docked / handheld test toggles (sa2_render_test_toggle_at; nothing on the Switch).
@@ -1013,6 +1022,9 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 /*parameters*/) {
     rex::latency::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, input latency)
     banjo::display_sync::NotePresented(swap_ordinal);  // banjo-nx (2026-10-19, latency batch 3)
   });
+  // At 60 fps, queue the finished image before waiting for a refresh so it has more time to make that refresh.
+  if (pace_after_present)
+    sa2::renut::PaceSwap(device_va);
   RunReadyCallbacks();
   if (capture_ticket) {
     rex::ui::RawImage image;

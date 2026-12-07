@@ -80,6 +80,10 @@ Atmosphère and about 8 GB free on its SD card.
 5. **On the Switch, hold R while starting any game** to open the Homebrew Menu, and start **FightingNX**. (The
    album doesn't give it enough memory.)
 
+When updating an existing checkout, run the installer in the same folder. It reuses the locally generated shaders
+when the game archives and shader tools match. The updated `fnc-nx.nro` and `fnc-nx.toml` are in `switch/fnc-nx/`
+in the installer output.
+
 ### Then: the HOME menu icon, for all 4 CPU cores
 
 From the Homebrew Menu the game gets 3 of the Switch's 4 CPU cores. From its own icon on the HOME menu (a
@@ -114,12 +118,16 @@ Your choices are kept after a restart.
 
 Mod menu by [berio23](https://github.com/berio23).
 
+The game can import your own Xbox 360 Fight Night Champion marketplace packages at startup. Put the original
+package files in `switch/fnc-nx/dlc/` on the SD card.
+
 <details>
 <summary><b>Performance, measured on a Switch</b></summary>
 
 <br>
 
-The game runs at 60 fps with its fight simulation at 30 ticks a second (the defaults), which keeps its speed correct.
+The 60 fps mode runs the fight simulation at 30 ticks a second. At 30 fps with four CPU cores and the built-in
+overclock enabled, the simulation uses the original 60 ticks a second for more frequent movement and input updates.
 
 **Overclock.** The Switch's GPU alone is too slow for 60 fps in fights. With the overclock on, FightingNX raises the
 clocks while it runs: CPU 1785 MHz (the CPU's boost mode), GPU 768 MHz (the docked GPU) and memory 1600 MHz, all

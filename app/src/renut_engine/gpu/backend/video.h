@@ -125,6 +125,7 @@ struct VideoState {
   uint32_t kick_lists_used[kFramesInFlight] = {};
   plume::RenderCommandList *pending_list = nullptr;
   uint64_t pending_ticket = 0;
+  uint64_t clean_ticket[kFramesInFlight] = {};
   uint32_t list_draws = 0;
   // Bumped each time a command list begins; bound state cached against an
   // older value has to be set again.

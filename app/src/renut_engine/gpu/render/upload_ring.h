@@ -72,6 +72,16 @@ public:
     return current_ < chunks_.size() ? chunks_[current_].buffer.get() : nullptr;
   }
   UploadAllocation Upload(const void *data, uint64_t size, uint64_t alignment = 256);
+  uint64_t PendingPublishBytes() const {
+    if (!host_cached_)
+      return 0;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i <= current_ && i < chunks_.size(); ++i) {
+      if (chunks_[i].written > chunks_[i].published)
+        bytes += chunks_[i].written - chunks_[i].published;
+    }
+    return bytes;
+  }
   uint64_t Bytes() const;
 
 private:

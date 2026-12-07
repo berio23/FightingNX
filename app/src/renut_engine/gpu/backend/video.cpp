@@ -577,13 +577,11 @@ bool UseRingCleaner() {
   return IsDeko3D() && banjo::renut_gpu::RingCleanerOn();
 }
 
-// Every range written so far is clean (handed to the cleaner and waited for, the rest by Publish).
+// Every range written so far is clean (wait for any async cleaner work queued for this slot, then flush the tail).
 void PublishAll(VideoState &s, uint32_t slot) {
-  if (UseRingCleaner()) {
-    std::vector<UploadRing::Range> ranges;
-    s.uploads[slot].HandOff(ranges);
-    RingCleaner::Instance().Enqueue(std::move(ranges));
-    RingCleaner::Instance().Wait(UINT64_MAX);
+  if (UseRingCleaner() && s.clean_ticket[slot] != 0) {
+    RingCleaner::Instance().Wait(s.clean_ticket[slot]);
+    s.clean_ticket[slot] = 0;
   }
   s.uploads[slot].Publish();
 }
@@ -1057,19 +1055,23 @@ void Video::KickLocked() {
   // at the next kick, so with banjo_deko3d_eager_kicks "input -> GPU done" was seen later, not done later).
   detail::NoteGpuDoneSeenLocked((cur + kFramesInFlight - 1) % kFramesInFlight, false);
 #endif
-  // The ring written up to this kick (its fills included) to the cleaner.
-  uint64_t ticket = 0;
-  if (detail::UseRingCleaner()) {
+  // Pre-clean accumulated uploads asynchronously on the cleaner thread once enough bytes have
+  // piled up, avoiding tiny/empty wakeups on intermediate kicks while preserving the slot's ticket.
+  constexpr uint64_t kRingCleanThresholdBytes = 256ull << 10;
+  if (detail::UseRingCleaner() && s.uploads[cur].PendingPublishBytes() >= kRingCleanThresholdBytes) {
     std::vector<UploadRing::Range> ranges;
     s.uploads[cur].HandOff(ranges);
-    ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges));
+    if (const uint64_t t = detail::RingCleaner::Instance().Enqueue(std::move(ranges)))
+      s.clean_ticket[cur] = t;
   }
-  // The list ended at the last kick: its memory is clean (its ranges were handed off then).
+  // The list ended at the last kick: wait for its clean ticket before submitting.
   if (s.pending_list) {
-    if (detail::UseRingCleaner())
-      detail::RingCleaner::Instance().Wait(s.pending_ticket);
-    else
+    if (detail::UseRingCleaner()) {
+      if (s.pending_ticket != 0)
+        detail::RingCleaner::Instance().Wait(s.pending_ticket);
+    } else {
       s.uploads[cur].Publish();
+    }
     const plume::RenderCommandList *lists[] = {s.pending_list};
     // banjo-nx (2026-10-20, banjo_deko3d_latency_trim): a fence for each kick submission, how far the GPU has got.
     plume::RenderCommandFence *fence = nullptr;
@@ -1092,6 +1094,7 @@ void Video::KickLocked() {
     detail::NoteGpuDoneSeenLocked((cur + kFramesInFlight - 1) % kFramesInFlight, false);
 #endif
     s.pending_list = nullptr;
+    s.pending_ticket = 0;
     banjo::renut_gpu::CountKickSubmit(0);
   }
   // The open list ends here when it holds enough draws; the frame goes on in a kick list of the slot.
@@ -1110,8 +1113,6 @@ void Video::KickLocked() {
   banjo::renut_gpu::record::Drain();
   plume::RenderCommandList *current = detail::SlotList(s, cur);
   current->end();
-  s.pending_list = current;
-  s.pending_ticket = detail::UseRingCleaner() ? ticket : 0;
   ++s.kick_lists_used[cur];
   s.slot_list[cur] = next.get();
   s.command_list = banjo::renut_gpu::record::Wrap(next.get());
@@ -1125,11 +1126,12 @@ void Video::KickLocked() {
   // next frame's first part as soon as it is recorded.
   // banjo-nx (2026-10-20, banjo_deko3d_eager_kicks): every list at its own kick, so the GPU works while the render
   // thread is still replaying the frame.
-  if (((banjo::renut_gpu::LatencyTrimOn() && !detail::g_trim.sent[cur]) || eager) && s.pending_list) {
-    if (detail::UseRingCleaner())
-      detail::RingCleaner::Instance().Wait(s.pending_ticket);
-    else
-      s.uploads[cur].Publish();
+  if ((banjo::renut_gpu::LatencyTrimOn() && !detail::g_trim.sent[cur]) || eager) {
+    if (detail::UseRingCleaner() && s.clean_ticket[cur] != 0) {
+      detail::RingCleaner::Instance().Wait(s.clean_ticket[cur]);
+      s.clean_ticket[cur] = 0;
+    }
+    s.uploads[cur].Publish();
     detail::LatencyTrim &t = detail::g_trim;
     plume::RenderCommandFence *fence = nullptr;
     if (t.kick_submits[cur] < VideoState::kKickLists) {
@@ -1138,7 +1140,7 @@ void Video::KickLocked() {
         f = s.device->createCommandFence();
       fence = f.get();
     }
-    const plume::RenderCommandList *lists[] = {s.pending_list};
+    const plume::RenderCommandList *lists[] = {current};
     s.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, fence);
     if (fence) {
       t.last_kick[cur] = plume::Deko3DCopyFence(fence);
@@ -1146,9 +1148,21 @@ void Video::KickLocked() {
     }
     detail::FirstGpuWorkLocked(cur);
     s.pending_list = nullptr;
+    s.pending_ticket = 0;
     banjo::renut_gpu::CountKickSubmit(0);
+    return;
   }
 #endif
+  if (detail::UseRingCleaner()) {
+    std::vector<UploadRing::Range> ranges;
+    s.uploads[cur].HandOff(ranges);
+    if (const uint64_t t = detail::RingCleaner::Instance().Enqueue(std::move(ranges)))
+      s.clean_ticket[cur] = t;
+    s.pending_ticket = s.clean_ticket[cur];
+  } else {
+    s.pending_ticket = 0;
+  }
+  s.pending_list = current;
 }
 
 plume::RenderCommandList *Video::CommandListLocked() {

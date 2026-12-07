@@ -587,6 +587,7 @@ constexpr uint32_t kQueuedStreamSlots = 2048;  // a power of two
 constexpr uint32_t kQueuedProbe = 16;
 std::vector<QueuedStream> g_queued_streams(kQueuedStreamSlots);
 uint64_t g_queued_generation = 1;
+bool g_interval_active = false;  // set on draws/checks so empty kicks do not advance g_flush_serial
 
 const UploadAllocation *FindQueuedStream(const StreamKey &key) {
   const size_t h = StreamKeyHash{}(key);
@@ -1032,6 +1033,7 @@ extern "C" uint64_t RexStoreCardsHostBytes(int which);
 // Whether the cards prove a cached copy last proven in interval 'proven' (UINT64_MAX: never, made at a flush) whose
 // guest bytes hashed 'hash' then. The cards are read, and cleared, before any hash of the range in this interval.
 bool CardsProve(const u8 *data, size_t bytes, uint64_t proven, uint64_t hash) {
+  g_interval_active = true;
   if (!banjo::renut_gpu::StoreCardsOn())
     return false;
   const bool clean = PagesClean(data, bytes, proven) && proven != UINT64_MAX;
@@ -1051,6 +1053,7 @@ bool CardsProve(const u8 *data, size_t bytes, uint64_t proven, uint64_t hash) {
 }
 
 uint64_t ExactHash(const void *data, size_t size) {
+  g_interval_active = true;
   const uintptr_t k = (reinterpret_cast<uintptr_t>(data) >> 4) ^ (uintptr_t(size) * 0x9E3779B1u);
   IntervalHash &e = g_interval_hashes[(k ^ (k >> 12)) & 4095];
   if (e.serial == g_flush_serial && e.data == data && e.size == size) {
@@ -1946,11 +1949,35 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
     while (first + count < 64 && ((remaining >> (63 - (first + count))) & 1))
       ++count;
     alignas(16) u32 lanes[64 * kConstantGroupBytes / 4];
+    static_assert(kConstantGroupBytes == 64);
+#if defined(__aarch64__)
+    const bool neon_swap = banjo::renut_gpu::NeonSwapOn();
+#endif
     for (u32 k = 0; k < count; ++k) {
       const u32 group = first + k;
       const u8 *guest = constants.Register(group * 4);
-      std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);
-      std::memcpy(lanes + k * (kConstantGroupBytes / 4), guest, kConstantGroupBytes);
+#if defined(__aarch64__)
+      if (neon_swap) {
+        u8 *cached_dst = last.bytes + group * kConstantGroupBytes;
+        u8 *lane_dst = reinterpret_cast<u8 *>(lanes + k * (kConstantGroupBytes / 4));
+        const uint8x16_t v0 = vld1q_u8(guest + 0);
+        const uint8x16_t v1 = vld1q_u8(guest + 16);
+        const uint8x16_t v2 = vld1q_u8(guest + 32);
+        const uint8x16_t v3 = vld1q_u8(guest + 48);
+        vst1q_u8(cached_dst + 0, v0);
+        vst1q_u8(cached_dst + 16, v1);
+        vst1q_u8(cached_dst + 32, v2);
+        vst1q_u8(cached_dst + 48, v3);
+        vst1q_u8(lane_dst + 0, vrev32q_u8(v0));
+        vst1q_u8(lane_dst + 16, vrev32q_u8(v1));
+        vst1q_u8(lane_dst + 32, vrev32q_u8(v2));
+        vst1q_u8(lane_dst + 48, vrev32q_u8(v3));
+      } else
+#endif
+      {
+        std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);
+        std::memcpy(lanes + k * (kConstantGroupBytes / 4), guest, kConstantGroupBytes);
+      }
       last.valid[group / 8] |= 0xFu << (group % 8 * 4);
       const u32 lits = (last.literal_regs[group / 8] >> (group % 8 * 4)) & 0xFu;
       if (lits) {
@@ -1959,8 +1986,13 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
       }
       remaining &= ~(uint64_t(1) << (63 - group));
     }
-    for (u32 k = 0; k < count * (kConstantGroupBytes / 4); ++k)
-      lanes[k] = std::byteswap(lanes[k]);
+#if defined(__aarch64__)
+    if (!neon_swap)
+#endif
+    {
+      for (u32 k = 0; k < count * (kConstantGroupBytes / 4); ++k)
+        lanes[k] = std::byteswap(lanes[k]);
+    }
     plume::Deko3DPushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
                              count * kConstantGroupBytes);
     pushed_bytes += count * kConstantGroupBytes;
@@ -2326,6 +2358,45 @@ using IndexCache = std::unordered_map<IndexKey, CachedIndices, IndexKeyHash>;
 IndexCache g_index_cache;
 EntryMemo<IndexCache, IndexKeyHash, 11> g_index_memo;  // banjo-nx: 2,048 slots of a key each (proposal 9)
 
+// Intra-flush deduplication of dynamic/uncached index range conversions (reuses g_queued_generation).
+struct QueuedIndices {
+  IndexKey key{};
+  u32 lo = 0, max_index = 0, index_count = 0;
+  plume::RenderIndexBufferView index_view;
+  uint64_t generation = 0;
+};
+constexpr uint32_t kQueuedIndexSlots = 1024;
+std::vector<QueuedIndices> g_queued_indices(kQueuedIndexSlots);
+
+const QueuedIndices *FindQueuedIndices(const IndexKey &key) {
+  const size_t h = IndexKeyHash{}(key);
+  for (uint32_t i = 0; i < kQueuedProbe; ++i) {
+    const QueuedIndices &q = g_queued_indices[(h + i) & (kQueuedIndexSlots - 1)];
+    if (q.generation != g_queued_generation)
+      return nullptr;
+    if (q.key == key)
+      return &q;
+  }
+  return nullptr;
+}
+
+void AddQueuedIndices(const IndexKey &key, u32 lo, u32 max_index, u32 index_count,
+                      const plume::RenderIndexBufferView &index_view) {
+  const size_t h = IndexKeyHash{}(key);
+  for (uint32_t i = 0; i < kQueuedProbe; ++i) {
+    QueuedIndices &q = g_queued_indices[(h + i) & (kQueuedIndexSlots - 1)];
+    if (q.generation != g_queued_generation || q.key == key) {
+      q.key = key;
+      q.lo = lo;
+      q.max_index = max_index;
+      q.index_count = index_count;
+      q.index_view = index_view;
+      q.generation = g_queued_generation;
+      return;
+    }
+  }
+}
+
 uint64_t HashIndices(const IndexKey &key) {
   return banjo::renut_gpu::ContentHash64(key.src, size_t(key.count) * (key.is32 ? 4 : 2));  // banjo-nx
 }
@@ -2640,6 +2711,16 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
       cacheable_indices = call.count <= kMaxDrawIndices;
       if (cacheable_indices && CachedIndexDraw(index_key, call, g))
         return true;
+      if (const QueuedIndices *qi = FindQueuedIndices(index_key)) {
+        if (qi->max_index >= max_range)
+          return false;
+        g.first_vertex = u32(int64_t(call.base_vertex) + qi->lo);
+        g.vertex_range = qi->max_index + 1;
+        g.indexed = true;
+        g.index_count = qi->index_count;
+        g.index_view = qi->index_view;
+        return true;
+      }
     }
     u32 hi = 0;
     if (!expand) {
@@ -2711,6 +2792,8 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
     g.index_count = u32(idx_count);
     g.index_view = plume::RenderIndexBufferView(
         alloc.ref, bytes, wide ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
+    if (call.indexed && !call.up_indices)
+      AddQueuedIndices(index_key, lo, max_index, g.index_count, g.index_view);
     if (cacheable_indices)
       TrackIndices(index_key, lo, max_index, from16);
   }
@@ -4278,8 +4361,11 @@ void FinishRecordingLocked(VideoState &) {
 } // namespace detail
 
 void FlushVertexFillsLocked() {
-  ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
   banjo::renut_gpu::CountKick();
+  if (g_stream_fills.empty() && g_copy_fills.empty() && !g_interval_active)
+    return;
+  g_interval_active = false;
+  ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
   for (const PendingStreamFill &f : g_stream_fills) {
     ConvertVertices(f.stream, f.guest, f.stride, f.count, f.endian, f.host);
     if (f.cacheable)
@@ -4334,7 +4420,8 @@ bool DrawsWithoutPixelShader(const GuestDevice &device, const Targets &t, const 
 // banjo-nx (2026-10-18, matching RenderDoc captures of Ryujinx to the game's shaders): banjo_renut_diag_draw_log_s
 // seconds after the first draw, every draw of the next two frames: its shaders, counts, target and state, in order.
 void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord *vs, const ShaderRecord *ps,
-             const Targets &targets, const PipelineKey &key, const SharedConstants &sc, u32 export_count) {
+             const Targets &targets, const PipelineKey &key, const SharedConstants &sc, u32 export_count,
+             const FloatConstants &vsc, const u32 *vs_used) {
   static const int32_t at = REXCVAR_GET(banjo_renut_diag_draw_log_s);
   if (at <= 0)
     return;
@@ -4363,6 +4450,45 @@ void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord 
             c0 ? int(c0->format) : -1, targets.color_count, targets.depth ? int(targets.depth->format) : -1,
             key.depth_control, key.blend_control[0], key.color_mask, key.alpha_to_coverage, sc.vertex_fetch_bytes,
             export_count);
+  // fnc-nx (2026-12-01, despawn after a headbutt): the vertex shader's float constants that are NaN or infinite
+  // (big-endian in the device), to tell broken bone matrices from draws the game left out.
+  u32 bad = 0, first_bad = 0, huge = 0, first_huge = 0;
+  for (u32 r = 0; r < 256; ++r) {
+    if (!((vs_used[r / 32] >> (r % 32)) & 1))
+      continue;  // only the registers the shader reads
+    const u8 *p = vsc.Register(r);
+    for (u32 c = 0; c < 4; ++c) {
+      const u32 bits = (u32(p[c * 4]) << 24) | (u32(p[c * 4 + 1]) << 16) | (u32(p[c * 4 + 2]) << 8) | p[c * 4 + 3];
+      float f;
+      std::memcpy(&f, &bits, 4);
+      if ((bits & 0x7F800000u) == 0x7F800000u) {
+        if (!bad++)
+          first_bad = r;
+      } else if (std::fabs(f) > 1e6f) {
+        if (!huge++)
+          first_huge = r;
+      }
+    }
+  }
+  if (bad || huge)
+    RGPU_INFO("[drawlog] frame {} draw {}: read vs constants: {} NaN/inf (first c{}), {} above 1e6 (first c{})", frame,
+              ordinal - 1, bad, first_bad, huge, first_huge);
+  // FNC_DUMP_VS=<hex hash>: every register that vertex shader reads, as four floats (the fighter's transforms).
+  static const char *dump_env = std::getenv("FNC_DUMP_VS");
+  static const uint64_t dump_hash = dump_env ? std::strtoull(dump_env, nullptr, 16) : 0;
+  if (dump_hash && vs && vs->hash == dump_hash) {
+    for (u32 r = 0; r < 256; ++r) {
+      if (!((vs_used[r / 32] >> (r % 32)) & 1))
+        continue;
+      const u8 *p = vsc.Register(r);
+      float v[4];
+      for (u32 c = 0; c < 4; ++c) {
+        const u32 bits = (u32(p[c * 4]) << 24) | (u32(p[c * 4 + 1]) << 16) | (u32(p[c * 4 + 2]) << 8) | p[c * 4 + 3];
+        std::memcpy(&v[c], &bits, 4);
+      }
+      RGPU_INFO("[drawlog] frame {} draw {} c{}: {} {} {} {}", frame, ordinal - 1, r, v[0], v[1], v[2], v[3]);
+    }
+  }
 }
 
 // sa2-nx (2026-10-20, sa2_renut_chain_reuse): the previous chain draw's targets and viewport (DrawStateLocked).
@@ -4406,6 +4532,7 @@ bool SameTargets(const Targets &a, const Targets &b) {
 
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   ++g_trace_draws;
+  g_interval_active = true;
   auto &s = State();
   const GuestDevice device(device_state);
   if (!device.valid())
@@ -5259,7 +5386,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   static const bool draw_log = !REXCVAR_GET(sa2_renut_lean_diagnostics) ||
                                REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0;
   if (draw_log)
-    DrawLog(call, geometry, vs, ps, targets, key, sc, export_count);
+    DrawLog(call, geometry, vs, ps, targets, key, sc, export_count, vs_constants, vs_used);
   // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the targets this draw can write.
   for (u32 i = 0; i < targets.color_count && i < key.color_count; ++i)
     if ((key.color_mask >> (4 * i)) & 0xF)
@@ -6792,7 +6919,32 @@ void PackGuestReadbackRow(const uint8_t *slice_base, uint32_t row_pitch, plume::
       }
       return;
     }
-    for (uint32_t x = 0; x < guest_w; ++x) {
+    uint32_t x = 0;
+#if defined(__aarch64__)
+    if ((host_format == F::R8G8B8A8_UNORM || host_format == F::B8G8R8A8_UNORM) && alloc_w == guest_w &&
+        alloc_h == guest_h &&
+        (guest_format == T::Fmt8_8_8_8 || guest_format == T::Fmt8_8_8_8_A ||
+         guest_format == T::Fmt8_8_8_8_As16_16_16_16)) {
+      const bool bgra = host_format == F::B8G8R8A8_UNORM;
+      auto host_ch = [bgra](uint8_t c) -> uint8_t {
+        return bgra && (c == 0 || c == 2) ? uint8_t(c ^ 2) : c;
+      };
+      const uint8_t s0 = host_ch(src_for_slot[0]);
+      const uint8_t s1 = host_ch(src_for_slot[1]);
+      const uint8_t s2 = host_ch(src_for_slot[2]);
+      const uint8_t s3 = host_ch(src_for_slot[3]);
+      alignas(16) const uint8_t tbl_bytes[16] = {
+          s0, s1, s2, s3, uint8_t(4 + s0), uint8_t(4 + s1), uint8_t(4 + s2), uint8_t(4 + s3),
+          uint8_t(8 + s0), uint8_t(8 + s1), uint8_t(8 + s2), uint8_t(8 + s3), uint8_t(12 + s0), uint8_t(12 + s1),
+          uint8_t(12 + s2), uint8_t(12 + s3),
+      };
+      const uint8x16_t tbl = vld1q_u8(tbl_bytes);
+      const uint8_t *src_row = slice_base + size_t(gy) * row_pitch;
+      for (; x + 4 <= guest_w; x += 4)
+        vst1q_u8(out + size_t(x) * 4, vqtbl1q_u8(vld1q_u8(src_row + size_t(x) * 4), tbl));
+    }
+#endif
+    for (; x < guest_w; ++x) {
       uint8_t rgba[4];
       if (host_format == F::R16G16B16A16_UNORM)
         ReadHostRgba16UnormTo8(slice_base, row_pitch, alloc_w, alloc_h, x, gy, guest_w, guest_h, scale, rgba);

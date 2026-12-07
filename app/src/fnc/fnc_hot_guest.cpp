@@ -2655,6 +2655,102 @@ inline uint32_t LoadBeU32(const uint8_t* p) noexcept {
 }
 
 // Kept out-of-line so check_switch_build never finds vector FMLA inside sub_82A87020 itself.
+#if defined(__aarch64__)
+inline void ConvDualGroup(uint8_t* __restrict y_g, const uint8_t* __restrict a_g, const uint8_t* __restrict ir0_g,
+                          const uint8_t* __restrict ir1_g, float32x4_t vs0, float32x4_t vs1) noexcept {
+  const int16x8x2_t r0_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir0_g));
+  const int16x8_t r0_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r0_16.val[0])));
+  const int16x8_t r0_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r0_16.val[1])));
+
+  const int16x8x2_t r1_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir1_g));
+  const int16x8_t r1_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r1_16.val[0])));
+  const int16x8_t r1_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r1_16.val[1])));
+
+  const float32x4_t h_re0 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r0_re16))), vs0),
+                                      vcvtq_f32_s32(vmovl_s16(vget_low_s16(r1_re16))), vs1);
+  const float32x4_t h_im0 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r0_im16))), vs0),
+                                      vcvtq_f32_s32(vmovl_s16(vget_low_s16(r1_im16))), vs1);
+  const float32x4_t h_re1 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r0_re16)), vs0),
+                                      vcvtq_f32_s32(vmovl_high_s16(r1_re16)), vs1);
+  const float32x4_t h_im1 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r0_im16)), vs0),
+                                      vcvtq_f32_s32(vmovl_high_s16(r1_im16)), vs1);
+
+  const float32x4x2_t a0_raw = vld2q_f32(reinterpret_cast<const float*>(a_g + 0u));
+  const float32x4x2_t y0_raw = vld2q_f32(reinterpret_cast<const float*>(y_g + 0u));
+  const float32x4x2_t a1_raw = vld2q_f32(reinterpret_cast<const float*>(a_g + 32u));
+  const float32x4x2_t y1_raw = vld2q_f32(reinterpret_cast<const float*>(y_g + 32u));
+
+  const float32x4_t a_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[0])));
+  const float32x4_t a_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[1])));
+  const float32x4_t y_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[0])));
+  const float32x4_t y_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[1])));
+
+  const float32x4_t a_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[0])));
+  const float32x4_t a_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[1])));
+  const float32x4_t y_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[0])));
+  const float32x4_t y_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[1])));
+
+  const float32x4_t prod_re0 = vfmsq_f32(vmulq_f32(h_re0, a_re0), h_im0, a_im0);
+  const float32x4_t prod_im0 = vfmaq_f32(vmulq_f32(h_im0, a_re0), h_re0, a_im0);
+  const float32x4_t prod_re1 = vfmsq_f32(vmulq_f32(h_re1, a_re1), h_im1, a_im1);
+  const float32x4_t prod_im1 = vfmaq_f32(vmulq_f32(h_im1, a_re1), h_re1, a_im1);
+
+  const float32x4x2_t out0 = {{
+      vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re0, prod_re0)))),
+      vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im0, prod_im0)))),
+  }};
+  const float32x4x2_t out1 = {{
+      vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re1, prod_re1)))),
+      vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im1, prod_im1)))),
+  }};
+  vst2q_f32(reinterpret_cast<float*>(y_g + 0u), out0);
+  vst2q_f32(reinterpret_cast<float*>(y_g + 32u), out1);
+}
+
+inline void ConvSingleGroup(uint8_t* __restrict y_g, const uint8_t* __restrict a_g, const uint8_t* __restrict ir_g,
+                            float32x4_t vs) noexcept {
+  const int16x8x2_t r_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir_g));
+  const int16x8_t r_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r_16.val[0])));
+  const int16x8_t r_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r_16.val[1])));
+
+  const float32x4_t h_re0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r_re16))), vs);
+  const float32x4_t h_im0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r_im16))), vs);
+  const float32x4_t h_re1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r_re16)), vs);
+  const float32x4_t h_im1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r_im16)), vs);
+
+  const float32x4x2_t a0_raw = vld2q_f32(reinterpret_cast<const float*>(a_g + 0u));
+  const float32x4x2_t y0_raw = vld2q_f32(reinterpret_cast<const float*>(y_g + 0u));
+  const float32x4x2_t a1_raw = vld2q_f32(reinterpret_cast<const float*>(a_g + 32u));
+  const float32x4x2_t y1_raw = vld2q_f32(reinterpret_cast<const float*>(y_g + 32u));
+
+  const float32x4_t a_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[0])));
+  const float32x4_t a_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[1])));
+  const float32x4_t y_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[0])));
+  const float32x4_t y_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[1])));
+
+  const float32x4_t a_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[0])));
+  const float32x4_t a_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[1])));
+  const float32x4_t y_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[0])));
+  const float32x4_t y_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[1])));
+
+  const float32x4_t prod_re0 = vfmsq_f32(vmulq_f32(h_re0, a_re0), h_im0, a_im0);
+  const float32x4_t prod_im0 = vfmaq_f32(vmulq_f32(h_im0, a_re0), h_re0, a_im0);
+  const float32x4_t prod_re1 = vfmsq_f32(vmulq_f32(h_re1, a_re1), h_im1, a_im1);
+  const float32x4_t prod_im1 = vfmaq_f32(vmulq_f32(h_im1, a_re1), h_re1, a_im1);
+
+  const float32x4x2_t out0 = {{
+      vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re0, prod_re0)))),
+      vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im0, prod_im0)))),
+  }};
+  const float32x4x2_t out1 = {{
+      vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re1, prod_re1)))),
+      vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im1, prod_im1)))),
+  }};
+  vst2q_f32(reinterpret_cast<float*>(y_g + 0u), out0);
+  vst2q_f32(reinterpret_cast<float*>(y_g + 32u), out1);
+}
+#endif
+
 [[gnu::noinline]] void ConvDualFast(uint8_t* __restrict y_be, const uint8_t* __restrict a_be,
                                     const uint8_t* __restrict ir0_be, const uint8_t* __restrict ir1_be, int32_t blocks,
                                     float scale0, float scale1) noexcept {
@@ -2662,58 +2758,19 @@ inline uint32_t LoadBeU32(const uint8_t* p) noexcept {
   const float32x4_t vs0 = vdupq_n_f32(scale0);
   const float32x4_t vs1 = vdupq_n_f32(scale1);
   const uint32_t n_groups = uint32_t(blocks) << 1;
-  for (uint32_t g = 0; g < n_groups; ++g) {
+  uint32_t g = 0;
+  for (; g + 1u < n_groups; g += 2u) {
     const uint32_t ir_off = g << 5;
     const uint32_t ay_off = g << 6;
-    if ((g & 1u) == 0u) {
-      __builtin_prefetch(ir0_be + ir_off + 256u, 0, 0);
-      __builtin_prefetch(ir1_be + ir_off + 256u, 0, 0);
-      __builtin_prefetch(a_be + ay_off + 384u, 0, 0);
-      __builtin_prefetch(y_be + ay_off + 384u, 1, 0);
-    }
-    const int16x8x2_t r0_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir0_be + ir_off));
-    const int16x8_t r0_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r0_16.val[0])));
-    const int16x8_t r0_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r0_16.val[1])));
-
-    const int16x8x2_t r1_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir1_be + ir_off));
-    const int16x8_t r1_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r1_16.val[0])));
-    const int16x8_t r1_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r1_16.val[1])));
-
-    const float32x4_t h_re0 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r0_re16))), vs0),
-                                        vcvtq_f32_s32(vmovl_s16(vget_low_s16(r1_re16))), vs1);
-    const float32x4_t h_im0 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r0_im16))), vs0),
-                                        vcvtq_f32_s32(vmovl_s16(vget_low_s16(r1_im16))), vs1);
-    const float32x4x2_t a0_raw = vld2q_f32(reinterpret_cast<const float*>(a_be + ay_off + 0u));
-    const float32x4_t a_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[0])));
-    const float32x4_t a_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[1])));
-    const float32x4x2_t y0_raw = vld2q_f32(reinterpret_cast<const float*>(y_be + ay_off + 0u));
-    const float32x4_t y_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[0])));
-    const float32x4_t y_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[1])));
-    const float32x4_t prod_re0 = vfmsq_f32(vmulq_f32(h_re0, a_re0), h_im0, a_im0);
-    const float32x4_t prod_im0 = vfmaq_f32(vmulq_f32(h_im0, a_re0), h_re0, a_im0);
-    const float32x4x2_t out0 = {{
-        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re0, prod_re0)))),
-        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im0, prod_im0)))),
-    }};
-    vst2q_f32(reinterpret_cast<float*>(y_be + ay_off + 0u), out0);
-
-    const float32x4_t h_re1 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r0_re16)), vs0),
-                                        vcvtq_f32_s32(vmovl_high_s16(r1_re16)), vs1);
-    const float32x4_t h_im1 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r0_im16)), vs0),
-                                        vcvtq_f32_s32(vmovl_high_s16(r1_im16)), vs1);
-    const float32x4x2_t a1_raw = vld2q_f32(reinterpret_cast<const float*>(a_be + ay_off + 32u));
-    const float32x4_t a_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[0])));
-    const float32x4_t a_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[1])));
-    const float32x4x2_t y1_raw = vld2q_f32(reinterpret_cast<const float*>(y_be + ay_off + 32u));
-    const float32x4_t y_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[0])));
-    const float32x4_t y_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[1])));
-    const float32x4_t prod_re1 = vfmsq_f32(vmulq_f32(h_re1, a_re1), h_im1, a_im1);
-    const float32x4_t prod_im1 = vfmaq_f32(vmulq_f32(h_im1, a_re1), h_re1, a_im1);
-    const float32x4x2_t out1 = {{
-        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re1, prod_re1)))),
-        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im1, prod_im1)))),
-    }};
-    vst2q_f32(reinterpret_cast<float*>(y_be + ay_off + 32u), out1);
+    __builtin_prefetch(ir0_be + ir_off + 256u, 0, 0);
+    __builtin_prefetch(ir1_be + ir_off + 256u, 0, 0);
+    __builtin_prefetch(a_be + ay_off + 512u, 0, 0);
+    __builtin_prefetch(y_be + ay_off + 512u, 1, 0);
+    ConvDualGroup(y_be + ay_off, a_be + ay_off, ir0_be + ir_off, ir1_be + ir_off, vs0, vs1);
+    ConvDualGroup(y_be + ay_off + 64u, a_be + ay_off + 64u, ir0_be + ir_off + 32u, ir1_be + ir_off + 32u, vs0, vs1);
+  }
+  if (g < n_groups) {
+    ConvDualGroup(y_be + (g << 6), a_be + (g << 6), ir0_be + (g << 5), ir1_be + (g << 5), vs0, vs1);
   }
 #else
   const uint32_t pairs = uint32_t(blocks) << 4;
@@ -2735,49 +2792,18 @@ inline uint32_t LoadBeU32(const uint8_t* p) noexcept {
 #if defined(__aarch64__)
   const float32x4_t vs = vdupq_n_f32(scale);
   const uint32_t n_groups = uint32_t(blocks) << 1;
-  for (uint32_t g = 0; g < n_groups; ++g) {
+  uint32_t g = 0;
+  for (; g + 1u < n_groups; g += 2u) {
     const uint32_t ir_off = g << 5;
     const uint32_t ay_off = g << 6;
-    if ((g & 1u) == 0u) {
-      __builtin_prefetch(ir_be + ir_off + 256u, 0, 0);
-      __builtin_prefetch(a_be + ay_off + 384u, 0, 0);
-      __builtin_prefetch(y_be + ay_off + 384u, 1, 0);
-    }
-    const int16x8x2_t r_16 = vld2q_s16(reinterpret_cast<const int16_t*>(ir_be + ir_off));
-    const int16x8_t r_re16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r_16.val[0])));
-    const int16x8_t r_im16 = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(r_16.val[1])));
-
-    const float32x4_t h_re0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r_re16))), vs);
-    const float32x4_t h_im0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(r_im16))), vs);
-    const float32x4x2_t a0_raw = vld2q_f32(reinterpret_cast<const float*>(a_be + ay_off + 0u));
-    const float32x4_t a_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[0])));
-    const float32x4_t a_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a0_raw.val[1])));
-    const float32x4x2_t y0_raw = vld2q_f32(reinterpret_cast<const float*>(y_be + ay_off + 0u));
-    const float32x4_t y_re0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[0])));
-    const float32x4_t y_im0 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y0_raw.val[1])));
-    const float32x4_t prod_re0 = vfmsq_f32(vmulq_f32(h_re0, a_re0), h_im0, a_im0);
-    const float32x4_t prod_im0 = vfmaq_f32(vmulq_f32(h_im0, a_re0), h_re0, a_im0);
-    const float32x4x2_t out0 = {{
-        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re0, prod_re0)))),
-        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im0, prod_im0)))),
-    }};
-    vst2q_f32(reinterpret_cast<float*>(y_be + ay_off + 0u), out0);
-
-    const float32x4_t h_re1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r_re16)), vs);
-    const float32x4_t h_im1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(r_im16)), vs);
-    const float32x4x2_t a1_raw = vld2q_f32(reinterpret_cast<const float*>(a_be + ay_off + 32u));
-    const float32x4_t a_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[0])));
-    const float32x4_t a_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(a1_raw.val[1])));
-    const float32x4x2_t y1_raw = vld2q_f32(reinterpret_cast<const float*>(y_be + ay_off + 32u));
-    const float32x4_t y_re1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[0])));
-    const float32x4_t y_im1 = vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(y1_raw.val[1])));
-    const float32x4_t prod_re1 = vfmsq_f32(vmulq_f32(h_re1, a_re1), h_im1, a_im1);
-    const float32x4_t prod_im1 = vfmaq_f32(vmulq_f32(h_im1, a_re1), h_re1, a_im1);
-    const float32x4x2_t out1 = {{
-        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_re1, prod_re1)))),
-        vreinterpretq_f32_u8(vrev32q_u8(vreinterpretq_u8_f32(vaddq_f32(y_im1, prod_im1)))),
-    }};
-    vst2q_f32(reinterpret_cast<float*>(y_be + ay_off + 32u), out1);
+    __builtin_prefetch(ir_be + ir_off + 256u, 0, 0);
+    __builtin_prefetch(a_be + ay_off + 512u, 0, 0);
+    __builtin_prefetch(y_be + ay_off + 512u, 1, 0);
+    ConvSingleGroup(y_be + ay_off, a_be + ay_off, ir_be + ir_off, vs);
+    ConvSingleGroup(y_be + ay_off + 64u, a_be + ay_off + 64u, ir_be + ir_off + 32u, vs);
+  }
+  if (g < n_groups) {
+    ConvSingleGroup(y_be + (g << 6), a_be + (g << 6), ir_be + (g << 5), vs);
   }
 #else
   const uint32_t pairs = uint32_t(blocks) << 4;
@@ -2991,6 +3017,106 @@ inline void LoadBoneMat(BoneMat& dst, const uint8_t* src) noexcept {
 }
 
 // Kept out-of-line so check_switch_build never finds vector FMLA inside sub_826D8178 itself.
+#if defined(__aarch64__)
+template <int B>
+inline void BlendBoneMat(const BoneMat* __restrict pal_le, const uint8_t* __restrict in_idx,
+                         const uint8_t* __restrict in_wgt, uint32_t v, float32x4_t zero, float32x4_t& r0,
+                         float32x4_t& r1, float32x4_t& r2) noexcept {
+  const uint8_t* ip = in_idx + v * uint32_t(B);
+  if constexpr (B == 1) {
+    const BoneMat& m0 = pal_le[ip[0]];
+    r0 = m0.r[0];
+    r1 = m0.r[1];
+    r2 = m0.r[2];
+  } else if constexpr (B == 2) {
+    const float32x2_t w = LoadBeF2(in_wgt + v * 8u);
+    const BoneMat& m0 = pal_le[ip[0]];
+    const BoneMat& m1 = pal_le[ip[1]];
+    r0 = vfmaq_lane_f32(vmulq_lane_f32(m0.r[0], w, 0), m1.r[0], w, 1);
+    r1 = vfmaq_lane_f32(vmulq_lane_f32(m0.r[1], w, 0), m1.r[1], w, 1);
+    r2 = vfmaq_lane_f32(vmulq_lane_f32(m0.r[2], w, 0), m1.r[2], w, 1);
+  } else if constexpr (B == 4) {
+    const float32x4_t w = LoadBeF4(in_wgt + v * 16u);
+    const BoneMat& m0 = pal_le[ip[0]];
+    const BoneMat& m1 = pal_le[ip[1]];
+    r0 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[0], w, 0), m1.r[0], w, 1);
+    r1 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[1], w, 0), m1.r[1], w, 1);
+    r2 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[2], w, 0), m1.r[2], w, 1);
+    if (vget_lane_u64(vreinterpret_u64_f32(vget_high_f32(w)), 0) != 0ull) {
+      const BoneMat& m2 = pal_le[ip[2]];
+      const BoneMat& m3 = pal_le[ip[3]];
+      const float32x4_t s0 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[0], w, 2), m3.r[0], w, 3);
+      const float32x4_t s1 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[1], w, 2), m3.r[1], w, 3);
+      const float32x4_t s2 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[2], w, 2), m3.r[2], w, 3);
+      r0 = vaddq_f32(r0, s0);
+      r1 = vaddq_f32(r1, s1);
+      r2 = vaddq_f32(r2, s2);
+    }
+  } else {
+    const uint8_t* wp = in_wgt + v * 24u;
+    const float32x4_t w03 = LoadBeF4(wp);
+    const float32x2_t w45 = LoadBeF2(wp + 16);
+    const BoneMat& m0 = pal_le[ip[0]];
+    const BoneMat& m1 = pal_le[ip[1]];
+    r0 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[0], w03, 0), m1.r[0], w03, 1);
+    r1 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[1], w03, 0), m1.r[1], w03, 1);
+    r2 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[2], w03, 0), m1.r[2], w03, 1);
+    const uint64_t hi23 = vget_lane_u64(vreinterpret_u64_f32(vget_high_f32(w03)), 0);
+    const uint64_t w45_u64 = vget_lane_u64(vreinterpret_u64_f32(w45), 0);
+    if ((hi23 | w45_u64) != 0ull) {
+      float32x4_t s0 = zero, s1 = zero, s2 = zero;
+      if (hi23 != 0ull) {
+        const BoneMat& m2 = pal_le[ip[2]];
+        const BoneMat& m3 = pal_le[ip[3]];
+        s0 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[0], w03, 2), m3.r[0], w03, 3);
+        s1 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[1], w03, 2), m3.r[1], w03, 3);
+        s2 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[2], w03, 2), m3.r[2], w03, 3);
+      }
+      if (w45_u64 != 0ull) {
+        const BoneMat& m4 = pal_le[ip[4]];
+        const BoneMat& m5 = pal_le[ip[5]];
+        r0 = vfmaq_lane_f32(r0, m4.r[0], w45, 0);
+        r1 = vfmaq_lane_f32(r1, m4.r[1], w45, 0);
+        r2 = vfmaq_lane_f32(r2, m4.r[2], w45, 0);
+        s0 = vfmaq_lane_f32(s0, m5.r[0], w45, 1);
+        s1 = vfmaq_lane_f32(s1, m5.r[1], w45, 1);
+        s2 = vfmaq_lane_f32(s2, m5.r[2], w45, 1);
+      }
+      r0 = vaddq_f32(r0, s0);
+      r1 = vaddq_f32(r1, s1);
+      r2 = vaddq_f32(r2, s2);
+    }
+  }
+}
+
+inline void TransformVertexMat(float32x4_t r0, float32x4_t r1, float32x4_t r2, float32x4_t zero,
+                               const uint8_t* in_pos_v, const uint8_t* in_v1_v, const uint8_t* in_v2_v,
+                               uint8_t* out_pos_v, float32x4_t& out_n, float32x4_t& out_t) noexcept {
+  const float32x4_t t0 = vtrn1q_f32(r0, r1);
+  const float32x4_t t1 = vtrn2q_f32(r0, r1);
+  const float32x4_t t2 = vtrn1q_f32(r2, zero);
+  const float32x4_t t3 = vtrn2q_f32(r2, zero);
+  const float32x4_t c0 = vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+  const float32x4_t c2 = vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+  const float32x4_t c1 = vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+  const float32x4_t c3 = vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+
+  const float32x4_t pos = LoadBeF4(in_pos_v);
+  const float32x4_t v1 = LoadBeF4(in_v1_v);
+  const float32x4_t v2 = LoadBeF4(in_v2_v);
+
+  float32x4_t out_p = vfmaq_laneq_f32(vmulq_laneq_f32(c3, pos, 3), c0, pos, 0);
+  out_p = vfmaq_laneq_f32(out_p, c1, pos, 1);
+  out_p = vfmaq_laneq_f32(out_p, c2, pos, 2);
+  StoreBeF4(out_pos_v, vsetq_lane_f32(1.0f, out_p, 3));
+
+  out_n = vfmaq_laneq_f32(vmulq_laneq_f32(c0, v1, 0), c1, v1, 1);
+  out_n = vfmaq_laneq_f32(out_n, c2, v1, 2);
+  out_t = vfmaq_laneq_f32(vmulq_laneq_f32(c0, v2, 0), c1, v2, 1);
+  out_t = vfmaq_laneq_f32(out_t, c2, v2, 2);
+}
+#endif
+
 template <int B>
 [[gnu::noinline]] void SkinChunk(const BoneMat* __restrict pal_le, const uint8_t* __restrict in_pos,
                                  const uint8_t* __restrict in_v1, const uint8_t* __restrict in_v2,
@@ -2999,8 +3125,9 @@ template <int B>
                                  uint8_t* __restrict out_v2, uint32_t n_verts) noexcept {
 #if defined(__aarch64__)
   const float32x4_t zero = vdupq_n_f32(0.0f);
-  for (uint32_t v = 0; v < n_verts; ++v) {
-    if ((v & 3u) == 0u) {
+  uint32_t v = 0;
+  for (; v + 1u < n_verts; v += 2u) {
+    if ((v & 2u) == 0u) {
       const uint32_t off16 = (v << 4) + 128u;
       __builtin_prefetch(in_pos + off16, 0, 0);
       __builtin_prefetch(in_v1 + off16, 0, 0);
@@ -3010,104 +3137,43 @@ template <int B>
         __builtin_prefetch(in_wgt + v * uint32_t(B * 4) + 128u, 0, 0);
       }
     }
+    float32x4_t r0a, r1a, r2a, r0b, r1b, r2b;
+    BlendBoneMat<B>(pal_le, in_idx, in_wgt, v, zero, r0a, r1a, r2a);
+    BlendBoneMat<B>(pal_le, in_idx, in_wgt, v + 1u, zero, r0b, r1b, r2b);
 
-    const uint8_t* ip = in_idx + v * uint32_t(B);
+    const uint32_t voff0 = v << 4;
+    const uint32_t voff1 = voff0 + 16u;
+    float32x4_t out_n0, out_t0, out_n1, out_t1;
+    TransformVertexMat(r0a, r1a, r2a, zero, in_pos + voff0, in_v1 + voff0, in_v2 + voff0, out_pos + voff0, out_n0,
+                       out_t0);
+    TransformVertexMat(r0b, r1b, r2b, zero, in_pos + voff1, in_v1 + voff1, in_v2 + voff1, out_pos + voff1, out_n1,
+                       out_t1);
+
+    // Normalize 4 vectors (n0, t0, n1, t1) using a single 4-wide rsqrt NR chain.
+    const float32x4_t p0 = vpaddq_f32(vmulq_f32(out_n0, out_n0), vmulq_f32(out_t0, out_t0));
+    const float32x4_t p1 = vpaddq_f32(vmulq_f32(out_n1, out_n1), vmulq_f32(out_t1, out_t1));
+    const float32x4_t len2 = vpaddq_f32(p0, p1);
+    float32x4_t inv = vrsqrteq_f32(len2);
+    inv = vmulq_f32(inv, vrsqrtsq_f32(vmulq_f32(len2, inv), inv));
+    inv = vmulq_f32(inv, vrsqrtsq_f32(vmulq_f32(len2, inv), inv));
+    inv = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(inv), vcgtq_f32(len2, zero)));
+
+    StoreBeF4(out_v1 + voff0, vsetq_lane_f32(0.0f, vmulq_laneq_f32(out_n0, inv, 0), 3));
+    StoreBeF4(out_v2 + voff0, vsetq_lane_f32(0.0f, vmulq_laneq_f32(out_t0, inv, 1), 3));
+    StoreBeF4(out_v1 + voff1, vsetq_lane_f32(0.0f, vmulq_laneq_f32(out_n1, inv, 2), 3));
+    StoreBeF4(out_v2 + voff1, vsetq_lane_f32(0.0f, vmulq_laneq_f32(out_t1, inv, 3), 3));
+  }
+  if (v < n_verts) {
     float32x4_t r0, r1, r2;
-    if constexpr (B == 1) {
-      const BoneMat& m0 = pal_le[ip[0]];
-      r0 = m0.r[0];
-      r1 = m0.r[1];
-      r2 = m0.r[2];
-    } else if constexpr (B == 2) {
-      const float32x2_t w = LoadBeF2(in_wgt + v * 8u);
-      const BoneMat& m0 = pal_le[ip[0]];
-      const BoneMat& m1 = pal_le[ip[1]];
-      r0 = vfmaq_lane_f32(vmulq_lane_f32(m0.r[0], w, 0), m1.r[0], w, 1);
-      r1 = vfmaq_lane_f32(vmulq_lane_f32(m0.r[1], w, 0), m1.r[1], w, 1);
-      r2 = vfmaq_lane_f32(vmulq_lane_f32(m0.r[2], w, 0), m1.r[2], w, 1);
-    } else if constexpr (B == 4) {
-      const float32x4_t w = LoadBeF4(in_wgt + v * 16u);
-      const BoneMat& m0 = pal_le[ip[0]];
-      const BoneMat& m1 = pal_le[ip[1]];
-      r0 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[0], w, 0), m1.r[0], w, 1);
-      r1 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[1], w, 0), m1.r[1], w, 1);
-      r2 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[2], w, 0), m1.r[2], w, 1);
-      if (vget_lane_u64(vreinterpret_u64_f32(vget_high_f32(w)), 0) != 0ull) {
-        const BoneMat& m2 = pal_le[ip[2]];
-        const BoneMat& m3 = pal_le[ip[3]];
-        const float32x4_t s0 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[0], w, 2), m3.r[0], w, 3);
-        const float32x4_t s1 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[1], w, 2), m3.r[1], w, 3);
-        const float32x4_t s2 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[2], w, 2), m3.r[2], w, 3);
-        r0 = vaddq_f32(r0, s0);
-        r1 = vaddq_f32(r1, s1);
-        r2 = vaddq_f32(r2, s2);
-      }
-    } else {
-      const uint8_t* wp = in_wgt + v * 24u;
-      const float32x4_t w03 = LoadBeF4(wp);
-      const float32x2_t w45 = LoadBeF2(wp + 16);
-      const BoneMat& m0 = pal_le[ip[0]];
-      const BoneMat& m1 = pal_le[ip[1]];
-      r0 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[0], w03, 0), m1.r[0], w03, 1);
-      r1 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[1], w03, 0), m1.r[1], w03, 1);
-      r2 = vfmaq_laneq_f32(vmulq_laneq_f32(m0.r[2], w03, 0), m1.r[2], w03, 1);
-      const bool has23 = vget_lane_u64(vreinterpret_u64_f32(vget_high_f32(w03)), 0) != 0ull;
-      const bool has45 = vget_lane_u64(vreinterpret_u64_f32(w45), 0) != 0ull;
-      if (has23 || has45) {
-        float32x4_t s0 = zero, s1 = zero, s2 = zero;
-        if (has23) {
-          const BoneMat& m2 = pal_le[ip[2]];
-          const BoneMat& m3 = pal_le[ip[3]];
-          s0 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[0], w03, 2), m3.r[0], w03, 3);
-          s1 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[1], w03, 2), m3.r[1], w03, 3);
-          s2 = vfmaq_laneq_f32(vmulq_laneq_f32(m2.r[2], w03, 2), m3.r[2], w03, 3);
-        }
-        if (has45) {
-          const BoneMat& m4 = pal_le[ip[4]];
-          const BoneMat& m5 = pal_le[ip[5]];
-          r0 = vfmaq_lane_f32(r0, m4.r[0], w45, 0);
-          r1 = vfmaq_lane_f32(r1, m4.r[1], w45, 0);
-          r2 = vfmaq_lane_f32(r2, m4.r[2], w45, 0);
-          s0 = vfmaq_lane_f32(s0, m5.r[0], w45, 1);
-          s1 = vfmaq_lane_f32(s1, m5.r[1], w45, 1);
-          s2 = vfmaq_lane_f32(s2, m5.r[2], w45, 1);
-        }
-        r0 = vaddq_f32(r0, s0);
-        r1 = vaddq_f32(r1, s1);
-        r2 = vaddq_f32(r2, s2);
-      }
-    }
-
-    const float32x4_t t0 = vtrn1q_f32(r0, r1);
-    const float32x4_t t1 = vtrn2q_f32(r0, r1);
-    const float32x4_t t2 = vtrn1q_f32(r2, zero);
-    const float32x4_t t3 = vtrn2q_f32(r2, zero);
-    const float32x4_t c0 = vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
-    const float32x4_t c2 = vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
-    const float32x4_t c1 = vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
-    const float32x4_t c3 = vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
-
+    BlendBoneMat<B>(pal_le, in_idx, in_wgt, v, zero, r0, r1, r2);
     const uint32_t voff = v << 4;
-    const float32x4_t pos = LoadBeF4(in_pos + voff);
-    const float32x4_t v1 = LoadBeF4(in_v1 + voff);
-    const float32x4_t v2 = LoadBeF4(in_v2 + voff);
-
-    float32x4_t out_p = vfmaq_laneq_f32(vmulq_laneq_f32(c3, pos, 3), c0, pos, 0);
-    out_p = vfmaq_laneq_f32(out_p, c1, pos, 1);
-    out_p = vfmaq_laneq_f32(out_p, c2, pos, 2);
-    StoreBeF4(out_pos + voff, vsetq_lane_f32(1.0f, out_p, 3));
-
-    float32x4_t out_n = vfmaq_laneq_f32(vmulq_laneq_f32(c0, v1, 0), c1, v1, 1);
-    out_n = vfmaq_laneq_f32(out_n, c2, v1, 2);
-    float32x4_t out_t = vfmaq_laneq_f32(vmulq_laneq_f32(c0, v2, 0), c1, v2, 1);
-    out_t = vfmaq_laneq_f32(out_t, c2, v2, 2);
-
+    float32x4_t out_n, out_t;
+    TransformVertexMat(r0, r1, r2, zero, in_pos + voff, in_v1 + voff, in_v2 + voff, out_pos + voff, out_n, out_t);
     const float32x4_t p0 = vpaddq_f32(vmulq_f32(out_n, out_n), vmulq_f32(out_t, out_t));
     const float32x2_t len2 = vget_low_f32(vpaddq_f32(p0, p0));
     float32x2_t inv = vrsqrte_f32(len2);
     inv = vmul_f32(inv, vrsqrts_f32(vmul_f32(len2, inv), inv));
     inv = vmul_f32(inv, vrsqrts_f32(vmul_f32(len2, inv), inv));
-    // Mask zero-length normals/tangents so 0 * +Inf cannot form NaN.
     inv = vreinterpret_f32_u32(vand_u32(vreinterpret_u32_f32(inv), vcgtz_f32(len2)));
     StoreBeF4(out_v1 + voff, vsetq_lane_f32(0.0f, vmulq_lane_f32(out_n, inv, 0), 3));
     StoreBeF4(out_v2 + voff, vsetq_lane_f32(0.0f, vmulq_lane_f32(out_t, inv, 1), 3));
@@ -3204,49 +3270,58 @@ inline void SelfTestCase(int& failures) {
       StoreBeF32(wgt + (v * uint32_t(B) + uint32_t(k)) * 4u, wk);
     }
   }
+  auto check_range = [&](uint32_t count) {
+    for (uint32_t v = 0; v < count; ++v) {
+      float m[3][4]{};
+      for (int k = 0; k < B; ++k) {
+        const float w = (B == 1) ? 1.0f : LoadBeF32(wgt + (v * uint32_t(B) + uint32_t(k)) * 4u);
+        const uint8_t* bp = pal + (uint32_t((v + k) & 3) << 6);
+        for (int r = 0; r < 3; ++r) {
+          for (int c = 0; c < 4; ++c) m[r][c] += w * LoadBeF32(bp + uint32_t(r * 16 + c * 4));
+        }
+      }
+      float ep[4], en[4], et[4];
+      float p[4], n1[4], n2[4];
+      for (int c = 0; c < 4; ++c) {
+        p[c] = LoadBeF32(in_p + v * 16 + c * 4);
+        n1[c] = LoadBeF32(in_n + v * 16 + c * 4);
+        n2[c] = LoadBeF32(in_t + v * 16 + c * 4);
+      }
+      for (int r = 0; r < 3; ++r) ep[r] = m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3] * p[3];
+      ep[3] = 1.0f;
+      auto norm_ref = [&](const float* s, float* o) {
+        for (int r = 0; r < 3; ++r) o[r] = m[r][0] * s[0] + m[r][1] * s[1] + m[r][2] * s[2];
+        const float l2 = o[0] * o[0] + o[1] * o[1] + o[2] * o[2];
+        const float inv = (l2 > 0.0f) ? (1.0f / std::sqrt(l2)) : 0.0f;
+        o[0] *= inv;
+        o[1] *= inv;
+        o[2] *= inv;
+        o[3] = 0.0f;
+      };
+      norm_ref(n1, en);
+      norm_ref(n2, et);
+      for (int c = 0; c < 4; ++c) {
+        const float gp = LoadBeF32(out_p + v * 16 + c * 4);
+        const float gn = LoadBeF32(out_n + v * 16 + c * 4);
+        const float gt = LoadBeF32(out_t + v * 16 + c * 4);
+        if (std::isnan(gp) || std::isnan(gn) || std::isnan(gt) || std::fabs(gp - ep[c]) > 1e-4f ||
+            std::fabs(gn - en[c]) > 1e-4f || std::fabs(gt - et[c]) > 1e-4f) {
+          ++failures;
+          REXLOG_ERROR("[hot] sub_826D8178 self-test failed B={} n={} v={} c={} got=({},{},{}) exp=({},{},{})", B,
+                       count, v, c, gp, gn, gt, ep[c], en[c], et[c]);
+          return false;
+        }
+      }
+    }
+    return true;
+  };
   SkinChunk<B>(pal_le, in_p, in_n, in_t, idx, (B == 1) ? nullptr : wgt, out_p, out_n, out_t, 4u);
-  for (uint32_t v = 0; v < 4; ++v) {
-    float m[3][4]{};
-    for (int k = 0; k < B; ++k) {
-      const float w = (B == 1) ? 1.0f : LoadBeF32(wgt + (v * uint32_t(B) + uint32_t(k)) * 4u);
-      const uint8_t* bp = pal + (uint32_t((v + k) & 3) << 6);
-      for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 4; ++c) m[r][c] += w * LoadBeF32(bp + uint32_t(r * 16 + c * 4));
-      }
-    }
-    float ep[4], en[4], et[4];
-    float p[4], n1[4], n2[4];
-    for (int c = 0; c < 4; ++c) {
-      p[c] = LoadBeF32(in_p + v * 16 + c * 4);
-      n1[c] = LoadBeF32(in_n + v * 16 + c * 4);
-      n2[c] = LoadBeF32(in_t + v * 16 + c * 4);
-    }
-    for (int r = 0; r < 3; ++r) ep[r] = m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3] * p[3];
-    ep[3] = 1.0f;
-    auto norm_ref = [&](const float* s, float* o) {
-      for (int r = 0; r < 3; ++r) o[r] = m[r][0] * s[0] + m[r][1] * s[1] + m[r][2] * s[2];
-      const float l2 = o[0] * o[0] + o[1] * o[1] + o[2] * o[2];
-      const float inv = (l2 > 0.0f) ? (1.0f / std::sqrt(l2)) : 0.0f;
-      o[0] *= inv;
-      o[1] *= inv;
-      o[2] *= inv;
-      o[3] = 0.0f;
-    };
-    norm_ref(n1, en);
-    norm_ref(n2, et);
-    for (int c = 0; c < 4; ++c) {
-      const float gp = LoadBeF32(out_p + v * 16 + c * 4);
-      const float gn = LoadBeF32(out_n + v * 16 + c * 4);
-      const float gt = LoadBeF32(out_t + v * 16 + c * 4);
-      if (std::isnan(gp) || std::isnan(gn) || std::isnan(gt) || std::fabs(gp - ep[c]) > 1e-4f ||
-          std::fabs(gn - en[c]) > 1e-4f || std::fabs(gt - et[c]) > 1e-4f) {
-        ++failures;
-        REXLOG_ERROR("[hot] sub_826D8178 self-test failed B={} v={} c={} got=({},{},{}) exp=({},{},{})", B, v, c,
-                     gp, gn, gt, ep[c], en[c], et[c]);
-        return;
-      }
-    }
-  }
+  if (!check_range(4u)) return;
+  std::memset(out_p, 0, 48u);
+  std::memset(out_n, 0, 48u);
+  std::memset(out_t, 0, 48u);
+  SkinChunk<B>(pal_le, in_p, in_n, in_t, idx, (B == 1) ? nullptr : wgt, out_p, out_n, out_t, 3u);
+  check_range(3u);
 }
 
 inline void RunSelfTest() {
@@ -3534,20 +3609,49 @@ inline float32x4_t Exp2Fast(float32x4_t y) noexcept {
   const float32x4_t vinv = vdupq_n_f32(1.0f / threshold);
   const float32x4_t vratio = vdupq_n_f32(ratio_exp);
   const float32x4_t vone = vdupq_n_f32(1.0f);
-  for (uint32_t i = 0; i < 256u; i += 4u) {
-    const float32x4_t ev = vld1q_f32(env_buf + i);
-    const uint32x4_t above = vcgtq_f32(ev, vthresh);
-    float32x4_t g = vone;
-    if (vmaxvq_u32(above) != 0u) {
-      const float32x4_t x = vbslq_f32(above, vmulq_f32(ev, vinv), vone);
-      const float32x4_t pw = Exp2Fast(vmulq_f32(Log2Fast(x), vratio));
-      g = vbslq_f32(above, pw, vone);
+  auto gain_above = [&](float32x4_t ev, uint32x4_t above) noexcept -> float32x4_t {
+    const float32x4_t x = vbslq_f32(above, vmulq_f32(ev, vinv), vone);
+    const float32x4_t pw = Exp2Fast(vmulq_f32(Log2Fast(x), vratio));
+    return vbslq_f32(above, pw, vone);
+  };
+  for (uint32_t i = 0; i < 256u; i += 16u) {
+    const float32x4_t ev0 = vld1q_f32(env_buf + i + 0u);
+    const float32x4_t ev1 = vld1q_f32(env_buf + i + 4u);
+    const float32x4_t ev2 = vld1q_f32(env_buf + i + 8u);
+    const float32x4_t ev3 = vld1q_f32(env_buf + i + 12u);
+    const uint32x4_t ab0 = vcgtq_f32(ev0, vthresh);
+    const uint32x4_t ab1 = vcgtq_f32(ev1, vthresh);
+    const uint32x4_t ab2 = vcgtq_f32(ev2, vthresh);
+    const uint32x4_t ab3 = vcgtq_f32(ev3, vthresh);
+    const uint32x4_t any = vorrq_u32(vorrq_u32(ab0, ab1), vorrq_u32(ab2, ab3));
+    float32x4_t g0 = vone, g1 = vone, g2 = vone, g3 = vone;
+    if (vmaxvq_u32(any) != 0u) {
+      g0 = gain_above(ev0, ab0);
+      g1 = gain_above(ev1, ab1);
+      g2 = gain_above(ev2, ab2);
+      g3 = gain_above(ev3, ab3);
     }
     if (combine) {
-      const float32x4_t prev = vld1q_f32(gain_le + i);
-      g = (link_mode == 0u) ? vminq_f32(prev, g) : vmaxq_f32(prev, g);
+      const float32x4_t p0 = vld1q_f32(gain_le + i + 0u);
+      const float32x4_t p1 = vld1q_f32(gain_le + i + 4u);
+      const float32x4_t p2 = vld1q_f32(gain_le + i + 8u);
+      const float32x4_t p3 = vld1q_f32(gain_le + i + 12u);
+      if (link_mode == 0u) {
+        g0 = vminq_f32(p0, g0);
+        g1 = vminq_f32(p1, g1);
+        g2 = vminq_f32(p2, g2);
+        g3 = vminq_f32(p3, g3);
+      } else {
+        g0 = vmaxq_f32(p0, g0);
+        g1 = vmaxq_f32(p1, g1);
+        g2 = vmaxq_f32(p2, g2);
+        g3 = vmaxq_f32(p3, g3);
+      }
     }
-    vst1q_f32(gain_le + i, g);
+    vst1q_f32(gain_le + i + 0u, g0);
+    vst1q_f32(gain_le + i + 4u, g1);
+    vst1q_f32(gain_le + i + 8u, g2);
+    vst1q_f32(gain_le + i + 12u, g3);
   }
 #else
   const float inv_thresh = 1.0f / threshold;

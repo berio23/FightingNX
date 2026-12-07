@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include <rex/cvar.h>
+#include <rex/platform.h>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -35,8 +36,8 @@ REXCVAR_DEFINE_BOOL(fnc_overclock, false, "Game",
 REXCVAR_DEFINE_DOUBLE(fnc_frame_rate, 60.0, "Game",
                       "Frame rate cap. The retail game runs at 30. Set 30 to restore it.");
 REXCVAR_DEFINE_DOUBLE(fnc_simulation_rate, 60.0, "Game",
-                      "Fight simulation ticks per second. The retail rate is 60.")
-    .range(30.0, 60.0)
+                      "Fight simulation ticks per second (30 to 60), or 0 for automatic Switch timing.")
+    .range(0.0, 60.0)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // fnc-nx (2026-12-01, mod menu): runtime settings the menu changes (fnc_mod_menu.cpp) and FNCReborn.toml keeps.
 REXCVAR_DEFINE_BOOL(fnc_crowd, true, "Game", "Draw the arena crowd (the mod menu's Crowd line)");
@@ -72,6 +73,16 @@ extern "C" void sub_822A9570(PPCContext& __restrict ctx, uint8_t* base) {
 static std::atomic<uint32_t> g_fnc_frame_timer{0};
 static std::atomic<double> g_fnc_frame_timer_rate{0.0};
 
+#if REX_PLATFORM_SWITCH
+extern "C" uint32_t RexSwitchProcessCoreMask();
+static std::atomic<uint32_t> g_fnc_auto_sim_timer{0};
+
+static double FncAutoSimulationRate() {
+  static const bool four_cores = (RexSwitchProcessCoreMask() & 8) != 0;
+  return four_cores && REXCVAR_GET(fnc_overclock) && REXCVAR_GET(fnc_frame_rate) < 45.0 ? 60.0 : 30.0;
+}
+#endif
+
 static void FncWriteBe32(uint8_t* base, uint32_t va, uint32_t v) {
   v = __builtin_bswap32(v);
   std::memcpy(base + va, &v, 4);
@@ -86,7 +97,8 @@ extern "C" void sub_827C6180(PPCContext& __restrict ctx, uint8_t* base) {
   static std::atomic<uint32_t> s_calls[4];
   static std::atomic<int64_t> s_window_start{0};
   uint32_t mode;
-  std::memcpy(&mode, base + ctx.r3.u32 + 56, 4);
+  const uint32_t timer = ctx.r3.u32;
+  std::memcpy(&mode, base + timer + 56, 4);
   mode = __builtin_bswap32(mode);
   s_calls[mode < 4 ? mode : 3].fetch_add(1, std::memory_order_relaxed);
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -125,6 +137,26 @@ extern "C" void sub_827C6180(PPCContext& __restrict ctx, uint8_t* base) {
     }
   }
   __imp__sub_827C6180(ctx, base);
+#if REX_PLATFORM_SWITCH
+  if (mode == 0 && timer == g_fnc_auto_sim_timer.load(std::memory_order_acquire)) {
+    const double rate = FncAutoSimulationRate();
+    uint32_t rate_bits;
+    std::memcpy(&rate_bits, base + timer + 64, sizeof(rate_bits));
+    float previous_rate;
+    rate_bits = __builtin_bswap32(rate_bits);
+    std::memcpy(&previous_rate, &rate_bits, sizeof(previous_rate));
+    if (previous_rate != rate) {
+      const uint64_t period = uint64_t(1e9 / rate + 0.5);
+      const float rate_float = float(rate);
+      std::memcpy(&rate_bits, &rate_float, sizeof(rate_bits));
+      // The completed tick already wrote its delta at +132. Change the period used by the next tick.
+      FncWriteBe32(base, timer + 64, rate_bits);
+      FncWriteBe64(base, timer + 72, period);
+      FncWriteBe64(base, timer + 88, 3 * period);
+      REXLOG_INFO("[FNC timing] simulation timer {:.0f} Hz -> {:.0f} Hz (automatic)", previous_rate, rate);
+    }
+  }
+#endif
 }
 
 extern "C" void __imp__sub_827C6380(PPCContext& __restrict ctx, uint8_t* base);
@@ -140,11 +172,20 @@ extern "C" void sub_827C6380(PPCContext& __restrict ctx, uint8_t* base) {
   } else if (!g_fnc_in_30hz_timer && ctx.r5.u32 == 0 && ctx.f1.f64 == 60.0) {
     // The fixed simulation timer supplies the tick duration to FGGameSim.
     // Apply the rate at construction so the scheduler and its tick duration agree.
-    const double rate = REXCVAR_GET(fnc_simulation_rate);
-    if (rate >= 30.0 && rate < 60.0) {
-      REXLOG_INFO("[FNC timing] simulation timer 60 Hz -> {:.0f} Hz (fnc_simulation_rate)", rate);
-      ctx.f1.f64 = rate;
+    const double configured_rate = REXCVAR_GET(fnc_simulation_rate);
+    double rate = configured_rate;
+#if REX_PLATFORM_SWITCH
+    if (rate == 0.0) {
+      g_fnc_auto_sim_timer.store(ctx.r3.u32, std::memory_order_release);
+      rate = FncAutoSimulationRate();
+      REXLOG_INFO("[FNC timing] automatic simulation rate {:.0f} Hz", rate);
     }
+#endif
+    if (configured_rate >= 30.0 && configured_rate < 60.0) {
+      REXLOG_INFO("[FNC timing] simulation timer 60 Hz -> {:.0f} Hz (fnc_simulation_rate)", rate);
+    }
+    if (rate >= 30.0 && rate <= 60.0)
+      ctx.f1.f64 = rate;
   }
   const bool frame_timer = g_fnc_in_30hz_timer;
   const uint32_t timer = ctx.r3.u32;

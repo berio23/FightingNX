@@ -348,6 +348,8 @@ namespace plume {
         DkIdxFormat indexFormat = DkIdxFormat_Uint16, boundIndexFormat = DkIdxFormat_Uint16;
         uint32_t indexSize = 2;
         DkGpuAddr indexAddress = 0;
+        DkBufExtents boundVtxBuffers[16]{};
+        uint32_t boundVtxValid = 0;
         bool descriptorsInvalidated = false;
         uint64_t descriptorEpoch = 0;
         const Deko3DFramebuffer *framebuffer = nullptr;
@@ -364,6 +366,7 @@ namespace plume {
         uint32_t sharedWordsSize = 0;
         DkViewport viewports[16]{};
         uint32_t viewportCount = 0;
+        uint32_t viewportFlippedMask = 0;
         DkScissor scissors[16]{};
         uint32_t scissorCount = 0;
         float blendConstant[4] = {};
