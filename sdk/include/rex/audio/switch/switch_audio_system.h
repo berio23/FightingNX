@@ -79,7 +79,7 @@ class SwitchAudioSystem final : public AudioSystem {
   bool StartOutput();
   void StopOutput();
   void OutputThreadMain();
-  void FillAndAppend(size_t buffer_index);
+  bool FillBuffer(size_t buffer_index);
   void PumpTick();
   // fnc-nx: audio_dump_output_s (the console's output saved to a WAV).
   void DumpOutput(const int16_t* samples, size_t count);

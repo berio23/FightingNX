@@ -70,6 +70,7 @@ constexpr int kOutputThreadPriority = 0x2B;
 constexpr size_t kOutputThreadStack = 0x10000;
 // Bounded so the thread notices shutdown even if the device stops releasing.
 constexpr u64 kWaitTimeoutNs = 100'000'000;
+constexpr u64 kRetryTimeoutNs = 5'000'000;
 // audio_switch_pump: one frame (256 samples) every 5.333 ms with absolute deadlines. With this many
 // frames queued or fewer, another one is requested on each tick, and below the minimum one more is
 // requested to catch up (the system clock and the audio clock do not match exactly).
@@ -254,6 +255,7 @@ void SwitchAudioDriver::RequestFrame() {
 struct SwitchAudioSystem::Output {
   Thread thread{};
   bool thread_created = false;
+  bool thread_started = false;
   std::atomic<bool> running{false};
   bool pump = false;  // audio_switch_pump, read when audio is opened
   bool conceal_gaps = false;
@@ -391,6 +393,7 @@ bool SwitchAudioSystem::StartOutput() {
     StopOutput();
     return false;
   }
+  output_->thread_started = true;
   return true;
 }
 
@@ -399,8 +402,10 @@ void SwitchAudioSystem::StopOutput() {
     return;
   }
   output_->running = false;
-  if (output_->thread_created) {
+  if (output_->thread_started) {
     threadWaitForExit(&output_->thread);
+  }
+  if (output_->thread_created) {
     threadClose(&output_->thread);
   }
   if (output_->audout_started) {
@@ -470,7 +475,7 @@ void SwitchAudioSystem::DumpOutput(const int16_t* samples, size_t count) {
   dump_ = std::vector<int16_t>();
 }
 
-void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
+bool SwitchAudioSystem::FillBuffer(size_t buffer_index) {
   Output& output = *output_;
   output.mix.fill(0.0f);
   // Snapshot once, so a change mid-buffer cannot split it across two mixes.
@@ -609,16 +614,9 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   RexSwitchPerfMax(23, static_cast<u64>(std::min(pico, 100.0f) * 10000.0f));
   output.buffers[buffer_index].data_size = kBufferBytes;
   output.buffers[buffer_index].data_offset = 0;
-  Result rc = audoutAppendAudioOutBuffer(&output.buffers[buffer_index]);
   RexSwitchPerfAdd(24, frames_mixed);
   RexSwitchPerfAdd(25, frames_missing);
-  if (R_SUCCEEDED(rc)) {
-    RexSwitchPerfAdd(26, pcm_nonzero ? 1 : 0);
-    RexSwitchPerfAdd(27, 1);
-  }
-  if (R_FAILED(rc)) {
-    REXLOG_ERROR("SwitchAudioSystem: audoutAppendAudioOutBuffer failed: 0x{:08X}", rc);
-  }
+  return pcm_nonzero;
 }
 
 void SwitchAudioSystem::PumpTick() {
@@ -639,13 +637,51 @@ void SwitchAudioSystem::PumpTick() {
 
 void SwitchAudioSystem::OutputThreadMain() {
   Output& output = *output_;
+  std::array<size_t, kBufferCount> pending{};
+  size_t pending_count = kBufferCount;
   for (size_t i = 0; i < kBufferCount; ++i) {
-    FillAndAppend(i);
+    pending[i] = i;
   }
+  bool front_prepared = false;
+  bool front_nonzero = false;
   const u64 interval = armGetSystemTickFreq() * SwitchAudioDriver::kChannelSamples / 48000;
   u64 deadline = armGetSystemTick() + interval;
   while (output.running.load(std::memory_order_relaxed)) {
-    u64 timeout_ns = kWaitTimeoutNs;
+    // A failed append leaves this buffer owned by the mixer. Keep its samples and retry it
+    // first so subsequent buffers play in order and the device never loses a buffer slot.
+    while (pending_count) {
+      const size_t index = pending[0];
+      const bool retrying = front_prepared;
+      if (!front_prepared) {
+        front_nonzero = FillBuffer(index);
+        front_prepared = true;
+      }
+      const Result rc = audoutAppendAudioOutBuffer(&output.buffers[index]);
+      if (R_FAILED(rc)) {
+        if (!retrying) {
+          REXLOG_WARN("SwitchAudioSystem: audoutAppendAudioOutBuffer failed: 0x{:08X}; retrying", rc);
+        }
+        AudioOutState state = AudioOutState_Started;
+        if (R_SUCCEEDED(audoutGetAudioOutState(&state)) && state == AudioOutState_Stopped) {
+          const Result start_rc = audoutStartAudioOut();
+          if (R_SUCCEEDED(start_rc)) {
+            REXLOG_INFO("SwitchAudioSystem: restarted stopped audout service");
+          } else if (!retrying) {
+            REXLOG_WARN("SwitchAudioSystem: audoutStartAudioOut retry failed: 0x{:08X}", start_rc);
+          }
+        }
+        break;
+      }
+      if (retrying) {
+        REXLOG_INFO("SwitchAudioSystem: audio output recovered after an append failure");
+      }
+      RexSwitchPerfAdd(26, front_nonzero ? 1 : 0);
+      RexSwitchPerfAdd(27, 1);
+      std::move(pending.begin() + 1, pending.begin() + pending_count, pending.begin());
+      --pending_count;
+      front_prepared = false;
+    }
+    u64 timeout_ns = pending_count ? kRetryTimeoutNs : kWaitTimeoutNs;
     if (output.pump) {
       const u64 now = armGetSystemTick();
       if (now >= deadline) {
@@ -656,21 +692,28 @@ void SwitchAudioSystem::OutputThreadMain() {
         }
         continue;
       }
-      timeout_ns = armTicksToNs(deadline - now);  // at most until the next deadline
+      timeout_ns = std::min(timeout_ns, armTicksToNs(deadline - now));
     }
     AudioOutBuffer* released = nullptr;
     u32 released_count = 0;
     Result rc = audoutWaitPlayFinish(&released, &released_count, timeout_ns);
     // libnx hands back one released buffer per call; drain the rest so none is
     // left out of the rotation.
-    while (R_SUCCEEDED(rc) && released && released_count) {
+    while (R_SUCCEEDED(rc) && released && released_count && pending_count < kBufferCount) {
       const ptrdiff_t index = released - output.buffers.data();
       if (index >= 0 && index < ptrdiff_t(kBufferCount)) {
-        FillAndAppend(size_t(index));
+        pending[pending_count++] = size_t(index);
+      }
+      if (pending_count == kBufferCount) {
+        break;
       }
       released = nullptr;
       released_count = 0;
       rc = audoutGetReleasedAudioOutBuffer(&released, &released_count);
+    }
+    if (R_FAILED(rc) && R_VALUE(rc) != KERNELRESULT(TimedOut)) {
+      // Service errors can return immediately, unlike a timeout.
+      svcSleepThread(kRetryTimeoutNs);
     }
   }
 }

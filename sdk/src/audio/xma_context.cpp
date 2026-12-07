@@ -1174,7 +1174,7 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
 #elif defined(__aarch64__)
   // NEON, bit-identical to the scalar loop below: clamp_float (isgreater/isless selects, so NaN becomes the
   // lower bound), multiply by 32767, truncate toward zero, big-endian int16, channels interleaved.
-  static_assert(kSamplesPerFrame % 4 == 0);
+  static_assert(kSamplesPerFrame % 8 == 0);
   const float32x4_t lo = vdupq_n_f32(-1.0f);
   const float32x4_t hi = vdupq_n_f32(1.0f);
   const float32x4_t scale_v = vdupq_n_f32(scale);
@@ -1187,15 +1187,18 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
   const auto in_channel_0 = reinterpret_cast<const float*>(samples[0]);
   if (is_two_channel) {
     const auto in_channel_1 = reinterpret_cast<const float*>(samples[1]);
-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
-      const int16x4x2_t z = vzip_s16(convert4(&in_channel_0[i]), convert4(&in_channel_1[i]));
-      const int16x8_t both = vcombine_s16(z.val[0], z.val[1]);
-      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i * 2]), vrev16q_u8(vreinterpretq_u8_s16(both)));
+    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
+      const int16x4x2_t z0 = vzip_s16(convert4(&in_channel_0[i]), convert4(&in_channel_1[i]));
+      const int16x4x2_t z1 = vzip_s16(convert4(&in_channel_0[i + 4]), convert4(&in_channel_1[i + 4]));
+      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i * 2]),
+               vrev16q_u8(vreinterpretq_u8_s16(vcombine_s16(z0.val[0], z0.val[1]))));
+      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i * 2 + 8]),
+               vrev16q_u8(vreinterpretq_u8_s16(vcombine_s16(z1.val[0], z1.val[1]))));
     }
   } else {
-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
-      vst1_u8(reinterpret_cast<uint8_t*>(&out[i]),
-              vrev16_u8(vreinterpret_u8_s16(convert4(&in_channel_0[i]))));
+    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
+      const int16x8_t both = vcombine_s16(convert4(&in_channel_0[i]), convert4(&in_channel_0[i + 4]));
+      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i]), vrev16q_u8(vreinterpretq_u8_s16(both)));
     }
   }
 #else
