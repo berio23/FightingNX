@@ -14,7 +14,7 @@
 #define UTILITY_OWN_TEXTURE_TABLE
 #include "utility.hlsli"
 
-#if DEPTH_RESOLVE_MS
+#if DEPTH_RESOLVE_MS && !defined(BANJO_DEKO3D)
 Texture2DMS<float> g_Depth[] : register(t0, space0);
 Texture2DMS<uint> g_Stencil[] : register(t0, space2);
 #else
@@ -57,10 +57,15 @@ PSOutput main(PSInput input)
     const int2 texel = int2(input.position.xy) + int2(g_Push.translate);
     const uint index = NonUniformResourceIndex(g_Push.textureIndex);
     uint stencil = 0;
-#if DEPTH_RESOLVE_MS
+#if DEPTH_RESOLVE_MS && !defined(BANJO_DEKO3D)
     const float depth = g_Depth[index].Load(texel, 0);
     if (g_Push.param1 != 0.0)
         stencil = g_Stencil[NonUniformResourceIndex(g_Push.samplerIndex)].Load(texel, 0) & 0xFF;
+#elif DEPTH_RESOLVE_MS && defined(BANJO_DEKO3D)
+    const int2 ms_texel = texel * int2(g_Push.scale);
+    const float depth = g_Depth[index].Load(int3(ms_texel, 0));
+    if (g_Push.param1 != 0.0)
+        stencil = g_Stencil[NonUniformResourceIndex(g_Push.samplerIndex)].Load(int3(ms_texel, 0)) & 0xFF;
 #else
     const float depth = g_Depth[index].Load(int3(texel, 0));
     if (g_Push.param1 != 0.0)

@@ -738,7 +738,11 @@ namespace plume {
             // Written into a local copy first: the GPU may read the descriptor block (other slots) while the CPU
             // writes it, so a slot is written whole, with one copy.
             DkImageDescriptor local;
-            dkImageDescriptorInitialize(&local, &view, loadStore, false);
+            // uam swaps srcB[0]/srcB[1] on bindless TLD.B.MS (putting sample 0 in the handle register),
+            // so decay 2DMS descriptors to samplesX*W x samplesY*H 2D views sampled via plain TLD.B.LZ
+            // (depth_resolve.hlsli multiplies texel coordinates by (samplesX, samplesY) on deko3d).
+            const bool decayMS = (t->type == DkImageType_2DMS || t->type == DkImageType_2DMSArray);
+            dkImageDescriptorInitialize(&local, &view, loadStore, decayMS);
             memcpy(d, &local, sizeof(local));
             // banjo-nx (2026-10-19, GPU, txq): the size a texture query of this view returns at level 0: the image's
             // size at the view's first level; the depth of a 3D image there, else the view's layers (all from its first

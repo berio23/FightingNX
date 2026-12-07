@@ -5603,6 +5603,15 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   cmd->setGraphicsDescriptorSet(s.texture_set.get(), 2);  // banjo-nx: the stencil view, read as uint
   UtilityPush push{};
   push.scale[0] = push.scale[1] = 1.0f;
+  if (IsDeko3D() && variant == 1) {
+    // Matches deko3d's decayMS sample grid (dkImageLayoutInitialize): 2x -> 2x1, 4x -> 2x2, 8x -> 4x2.
+    switch (surface->samples) {
+      case plume::RenderSampleCount::COUNT_2: push.scale[0] = 2.0f; push.scale[1] = 1.0f; break;
+      case plume::RenderSampleCount::COUNT_4: push.scale[0] = 2.0f; push.scale[1] = 2.0f; break;
+      case plume::RenderSampleCount::COUNT_8: push.scale[0] = 4.0f; push.scale[1] = 2.0f; break;
+      default: break;
+    }
+  }
   push.translate[0] = float(scale.Coord(src.x1) - scale.Coord(dest_x));
   push.translate[1] = float(scale.Coord(src.y1) - scale.Coord(dest_y));
   push.texture_index = source_slot;
