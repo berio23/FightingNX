@@ -358,16 +358,16 @@ def prepare(game, env):
           f"-DRENUT_SHADER_CAPTURE_DIR={SHADERS.as_posix()}", env=env)
 
 
-def extract_shaders(game, env):
+def extract_shaders(game, destination, env):
     """Every shader container from the game's own archives (tools/fnc_extract_shaders.py): no capture run."""
     stage("Extracting the shaders from your game files")
     if TOOLS:
         (ROOT / "out/lzxdec").mkdir(parents=True, exist_ok=True)
         shutil.copyfile(TOOLS / "bin/lzxdec.dll", ROOT / "out/lzxdec/lzxdec.dll")
     clang = shutil.which("clang", path=env["PATH"])
-    script("fnc_extract_shaders.py", "--game", game, "--out", SHADERS, *(("--clang", clang) if clang else ()),
+    script("fnc_extract_shaders.py", "--game", game, "--out", destination, *(("--clang", clang) if clang else ()),
            env=env)
-    if not any(SHADERS.glob("vs_*.bin")) or not any(SHADERS.glob("ps_*.bin")):
+    if not any(destination.glob("vs_*.bin")) or not any(destination.glob("ps_*.bin")):
         raise ValueError("No shaders were found in the game files. Check that databigs/xenon/shaders.big exists.")
 
 
@@ -570,23 +570,66 @@ def host_shader_tools(devkit, env):
         compile_target(uam, "uam_tool", env=compile_env)
 
 
-def shader_package(devkit, env):
+def shader_fingerprint(paths):
+    digest = hashlib.sha256()
+    for path in paths:
+        file_digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                file_digest.update(block)
+        digest.update(os.fsencode(path))
+        digest.update(b"\0")
+        digest.update(file_digest.digest())
+    return digest.hexdigest()
+
+
+def shader_package(game, devkit, env):
     host_shader_tools(devkit, env)
-    stage("Translating captured shaders for Switch")
+    if TOOLS:
+        recompiler = TOOLS / "bin/XenosRecomp.exe"
+        decoder_inputs = (TOOLS / "bin/lzxdec.dll",)
+    else:
+        compile_target(PC, "renut_xenos_recomp", env=env)
+        recompiler = PC / "xenos_recomp/build/XenosRecomp/XenosRecomp.exe"
+        mspack = ROOT / "sdk/thirdparty/libmspack/libmspack/mspack"
+        decoder_inputs = (ROOT / "tools/lzxdec/lzxdec.c", mspack / "lzxd.c", *sorted(mspack.glob("*.h")))
+    xenos_dir = ROOT / "app/thirdparty/reblue-XenosRecomp"
+    shader_header = xenos_dir / "XenosRecomp/shader_common.h"
+    inputs = (
+        *sorted((game / "databigs").rglob("*.big")),
+        *decoder_inputs, recompiler, shader_header, Path(env["FNC_ZSTD"]),
+        xenos_dir / "thirdparty/dxc-bin/bin/x64/dxcompiler.dll",
+        ROOT / "out/deko3d_tools/spirv-cross-build/spirv-cross.exe",
+        ROOT / "out/deko3d_tools/uam-build/uam.exe",
+        *(ROOT / "tools" / name for name in (
+            "fnc_extract_shaders.py", "renut_switch_shader_cache.py", "deko3d_shaders.py", "deko3d_glsl.py",
+            "deko3d_glsl_opt.py", "deko3d_shader_package.py",
+        )),
+        Path(__file__),
+    )
+    package_dir = ROOT / "app/out/renut_switch"
+    outputs = tuple(package_dir / name for name in (
+        "shader_cache_switch.cpp", "spirv_cache.zst", "deko3d_glsl_switch.cpp", "deko3d_glsl.bin",
+    ))
+    stamp = OUT / "shaders.sha256"
+    fingerprint = shader_fingerprint(inputs)
+    if stamp.is_file() and all(path.is_file() for path in outputs):
+        if stamp.read_text(encoding="utf-8") == fingerprint + shader_fingerprint(outputs):
+            stage("Reusing the local Switch shaders")
+            return
+
+    stamp.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=OUT, prefix="shader-build-") as folder:
         folder = Path(folder)
+        extracted = folder / "extracted"
+        extract_shaders(game, extracted, env)
+        stage("Translating captured shaders for Switch")
         spirv = folder / "spirv"
         spirv.mkdir()
         shader_env = dict(env, BANJO_DEKO3D_SPIRV_DIR=str(spirv))
-        if TOOLS:
-            recompiler = TOOLS / "bin/XenosRecomp.exe"
-        else:
-            compile_target(PC, "renut_xenos_recomp", env=env)
-            recompiler = PC / "xenos_recomp/build/XenosRecomp/XenosRecomp.exe"
         output = PC / "renut_gpu/shader_cache.cpp"
         output.parent.mkdir(parents=True, exist_ok=True)
-        run(recompiler, SHADERS, output,
-            ROOT / "app/thirdparty/reblue-XenosRecomp/XenosRecomp/shader_common.h", env=shader_env)
+        run(recompiler, extracted, output, shader_header, env=shader_env)
         failed = list(spirv.glob("*.fail"))
         if failed:
             raise ValueError(f"DXC could not translate {len(failed)} captured shaders.")
@@ -596,6 +639,9 @@ def shader_package(devkit, env):
             raise ValueError("The shader conversion log reports shaders that could not be converted.")
         script("deko3d_glsl_opt.py", "--in", folder / "glsl", "--out", folder / "optimized", "--check", env=env)
         script("deko3d_shader_package.py", "--glsl", folder / "optimized", env=env)
+    temporary_stamp = stamp.with_suffix(".tmp")
+    temporary_stamp.write_text(fingerprint + shader_fingerprint(outputs), encoding="utf-8")
+    temporary_stamp.replace(stamp)
 
 
 def save_setting(path, key, value):
@@ -654,8 +700,7 @@ def main():
         stage("Checking your build tools")
         env = build_environment(devkit)
         prepare(game, env)
-        extract_shaders(game, env)
-        shader_package(devkit, env)
+        shader_package(game, devkit, env)
         stage("Building the Switch app")
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             ROOT / "tools/win/build_switch.ps1", "-BuildDir", OUT / "switch",

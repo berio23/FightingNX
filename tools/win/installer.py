@@ -50,7 +50,7 @@ LOG_H = 230
 
 # The build's stages (installer_build.py, "::stage::" lines) are the rounds; the last line means the fight is won.
 ROUNDS = ("Checking your build tools", "Preparing build dependencies", "Recompiling your game",
-          "Extracting the shaders from your game files", "Building the shader tools",
+          "Building the shader tools", "Extracting the shaders from your game files",
           "Translating captured shaders for Switch", "Building the Switch app", "Preparing the SD card folder")
 DONE_STAGE = "Switch folder ready"
 
@@ -409,7 +409,12 @@ class RingInstaller:
     def enter_round(self, stage):
         if stage == DONE_STAGE:
             return
-        n = ROUNDS.index(stage) if stage in ROUNDS else max(self.round, 0)
+        if stage in ROUNDS:
+            n = ROUNDS.index(stage)
+        elif stage == "Reusing the local Switch shaders":
+            n = ROUNDS.index("Translating captured shaders for Switch")
+        else:
+            n = max(self.round, 0)
         self.round = n
         self.say(f"Round {n + 1} of {len(ROUNDS)}", stage, GOLD)
         self.rope_kick = time.monotonic()
