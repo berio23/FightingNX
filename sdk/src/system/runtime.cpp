@@ -34,6 +34,8 @@ REXCVAR_DEFINE_STRING(game_data_root, "", "Runtime", "Override game data path");
 REXCVAR_DEFINE_STRING(user_data_root, "", "Runtime", "Override user data path");
 REXCVAR_DEFINE_STRING(update_data_root, "", "Runtime", "Override update data path");
 REXCVAR_DEFINE_STRING(cache_root, "", "Runtime", "Override shader cache path");
+REXCVAR_DEFINE_BOOL(mount_cache_drive, false, "Runtime",
+                    "Mount cache: utility drive backed by <cache_root>/utility (cleared on startup)");
 REXCVAR_DEFINE_STRING(metadata_root, "", "Runtime", "Override metadata path");
 // The asset cache (filesystem/devices/pack_device.h, ported from Fruit Ninja NX): the game data folder as one pack
 // file, <game_data_root>.nxpack + .nxidx next to it. On the Switch every file open on the SD card is costly and the
@@ -393,9 +395,36 @@ bool Runtime::SetupVfs() {
     REXSYS_DEBUG("  Registered NullDevice for \\Device\\Harddisk0\\{{Partition0,Cache0,Cache1}}");
   }
 
-  // NOTE: Do NOT register a device for cache: paths
-  // Games handle "device not found" gracefully but don't handle actual device
-  // errors (like NAME_COLLISION) well. Let cache: fail cleanly.
+  // Optional Xbox 360 cache: utility drive (e.g., EA CoreReplay scratch files in Fight Night
+  // Champion). Uses a dedicated cleared <cache_root>/utility subdirectory so stale .tmp files from
+  // prior runs cannot trigger OBJECT_NAME_COLLISION and host shader caches stay untouched.
+  if (REXCVAR_GET(mount_cache_drive)) {
+    const std::filesystem::path base_cache =
+        !cache_root_.empty() ? cache_root_
+                             : (user_data_root_.empty() ? std::filesystem::path{} : user_data_root_ / "cache");
+    if (!base_cache.empty()) {
+      std::error_code abs_ec;
+      auto abs_cache = std::filesystem::absolute(base_cache, abs_ec);
+      auto utility_dir = (abs_ec ? base_cache : abs_cache) / "utility";
+
+      std::error_code rm_ec;
+      std::filesystem::remove_all(utility_dir, rm_ec);
+      std::error_code mk_ec;
+      std::filesystem::create_directories(utility_dir, mk_ec);
+
+      auto cache_mount = "\\Device\\Cache";
+      auto cache_device = std::make_unique<rex::filesystem::HostPathDevice>(
+          cache_mount, utility_dir, /*read_only=*/false, /*allow_share_delete=*/true,
+          /*sectors_per_allocation_unit=*/32);
+      if (cache_device->Initialize() && file_system_->RegisterDevice(std::move(cache_device))) {
+        file_system_->RegisterSymbolicLink("cache:", cache_mount);
+        REXSYS_INFO("  Mounted utility cache '{}' at cache:", utility_dir.string());
+      } else {
+        REXSYS_WARN("Runtime::SetupVfs: Failed to mount utility cache '{}' at cache:",
+                    utility_dir.string());
+      }
+    }
+  }
 
   return true;
 }

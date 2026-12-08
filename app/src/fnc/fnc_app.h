@@ -92,7 +92,7 @@ class FncApp : public rex::ReXApp {
     // passed full Switch verification in gpu_opt_02 and stay on by default.
     // Lower IO range-cache floor for 22-34 KB audio streams.
     // Use GetFlagSource() == kDefault (not HasNonDefaultValue()) so explicit TOML overrides matching defaults apply.
-    for (const char* key : {"sa2_cpu_enhancements", "banjo_renut_store_cards"}) {
+    for (const char* key : {"sa2_cpu_enhancements", "banjo_renut_store_cards", "mount_cache_drive"}) {
       if (rex::cvar::GetFlagSource(key) == rex::cvar::Source::kDefault) rex::cvar::SetFlagByName(key, "true");
     }
     if (rex::cvar::GetFlagSource("sa2_noncpu_enhancements") == rex::cvar::Source::kDefault) {

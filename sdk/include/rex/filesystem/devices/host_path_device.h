@@ -40,7 +40,8 @@ StatsPaths ReadStatsPaths();
 class HostPathDevice : public Device {
  public:
   HostPathDevice(const std::string_view mount_path, const std::filesystem::path& host_path,
-                 bool read_only, bool allow_share_delete = false);
+                 bool read_only, bool allow_share_delete = false,
+                 uint32_t sectors_per_allocation_unit = 1);
   ~HostPathDevice() override;
 
   bool Initialize() override;
@@ -61,7 +62,7 @@ class HostPathDevice : public Device {
 
   uint32_t total_allocation_units() const override { return 128 * 1024; }
   uint32_t available_allocation_units() const override { return 128 * 1024; }
-  uint32_t sectors_per_allocation_unit() const override { return 1; }
+  uint32_t sectors_per_allocation_unit() const override { return sectors_per_allocation_unit_; }
   uint32_t bytes_per_sector() const override { return 0x200; }
 
  private:
@@ -78,6 +79,7 @@ class HostPathDevice : public Device {
   std::unique_ptr<Entry> root_entry_;
   bool read_only_;
   bool allow_share_delete_;
+  uint32_t sectors_per_allocation_unit_;
 };
 
 }  // namespace rex::filesystem
