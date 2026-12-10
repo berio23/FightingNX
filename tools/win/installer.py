@@ -22,7 +22,7 @@ import tkinter.font as tkfont
 import wave
 import webbrowser
 
-from installer_build import ROOT, OUT, SD_ROOT, FORWARDER_GUIDE, validate_game
+from installer_build import ROOT, OUT, SD_ROOT, FORWARDER_GUIDE, installed_folder, validate_game
 
 # ---- the ring's colours ---------------------------------------------------------------------------------------
 ARENA = "#0D1A2E"        # the dark arena around the ring
@@ -119,6 +119,7 @@ class RingInstaller:
         self.round = -1
         self.log_open = False
         self.started = 0.0
+        self.update_folder = None
         self.spot = 0.35        # the spotlight: dim until the fight starts
         self.rope_kick = None   # when the ropes were last hit (time.monotonic())
 
@@ -263,6 +264,11 @@ class RingInstaller:
             c.tag_bind(item, "<Button-1>", lambda _: self.start())
             c.tag_bind(item, "<Enter>", lambda _: self.hover(True))
             c.tag_bind(item, "<Leave>", lambda _: self.hover(False))
+        update = tk.Button(self.window, text="Update from SD…", command=self.choose_update,
+                           bg="#1E3352", fg=TEXT, activebackground="#29466F", activeforeground=TEXT,
+                           relief="flat", font=self.f_label, cursor="hand2", bd=0)
+        c.create_window(*self.P(700, 568), window=update, anchor="w", width=self.px(154), height=self.px(32))
+        self.fields.append(update)
         # The overclock question (the mod menu switches it later).
         check = tk.Checkbutton(self.window, variable=self.overclock, text="Overclock the Switch while FightingNX runs",
                                bg=ARENA, fg=TEXT, activebackground=ARENA, activeforeground=TEXT, selectcolor=FIELD,
@@ -318,8 +324,9 @@ class RingInstaller:
         self.canvas.itemconfigure(self.button, fill=GOLD if on else "#33445F")
         self.canvas.itemconfigure(self.button_text, fill=ARENA if on else "#7A8BA5",
                                   text="In the ring..." if self.busy else "Start the build")
-        staged = (SD_ROOT / "switch/fnc-nx/fnc-nx.nro").is_file()
-        self.canvas.itemconfigure(self.sd_link, fill=GOLD if staged and not self.busy else "#4E6280")
+        installed = self.update_folder or SD_ROOT / "switch/fnc-nx"
+        self.canvas.itemconfigure(self.sd_link, fill=GOLD if (installed / "fnc-nx.nro").is_file()
+                                  and not self.busy else "#4E6280")
         if not self.busy and self.round < 0:
             self.show_idle()
 
@@ -356,8 +363,9 @@ class RingInstaller:
         self.canvas.itemconfigure(self.log_link, text="Hide the build log" if self.log_open else "Show the build log")
 
     def open_sd(self):
-        if (SD_ROOT / "switch/fnc-nx/fnc-nx.nro").is_file() and not self.busy:
-            os.startfile(SD_ROOT / "switch")
+        installed = self.update_folder or SD_ROOT / "switch/fnc-nx"
+        if (installed / "fnc-nx.nro").is_file() and not self.busy:
+            os.startfile(self.update_folder or SD_ROOT / "switch")
 
     def append(self, line):
         self.log.configure(state="normal")
@@ -375,6 +383,27 @@ class RingInstaller:
         except (OSError, ValueError) as error:
             self.say("Check the game folder", str(error), ROPE_RED)
             return
+        self.start_build(game, devkit, update_folder=None)
+
+    def choose_update(self):
+        if self.busy:
+            return
+        devkit = self.devkit.get().strip()
+        if not devkit:
+            self.say("Choose the devkitPro folder", "Use the folder that setup installed.", ROPE_RED)
+            return
+        path = filedialog.askdirectory(parent=self.window, title="Select the SD card or switch/fnc-nx to update")
+        if not path:
+            return
+        try:
+            dest = installed_folder(Path(path))
+        except (OSError, ValueError) as error:
+            self.say("Check the SD card folder", str(error), ROPE_RED)
+            return
+        self.start_build(dest / "game_root", Path(devkit), update_folder=dest)
+
+    def start_build(self, game, devkit, *, update_folder):
+        self.update_folder = update_folder
         self.busy = True
         self.round = 0
         self.started = time.monotonic()
@@ -382,9 +411,10 @@ class RingInstaller:
         self.refresh()
         ring_bell(1)
         self.fade_spot(1.0)
-        threading.Thread(target=self.run, args=(game, devkit), daemon=True).start()
+        overclock = "on" if self.overclock.get() else "off"
+        threading.Thread(target=self.run, args=(game, devkit, update_folder, overclock), daemon=True).start()
 
-    def run(self, game, devkit):
+    def run(self, game, devkit, update_folder, overclock):
         result = 1
         try:
             OUT.mkdir(parents=True, exist_ok=True)
@@ -392,8 +422,11 @@ class RingInstaller:
             if python.name.lower() == "pythonw.exe":
                 python = python.with_name("python.exe")
             command = [str(python), "-u", str(Path(__file__).with_name("installer_build.py")), "build",
-                       "--game", str(game.resolve()), "--devkitpro", str(devkit.resolve()),
-                       "--overclock", "on" if self.overclock.get() else "off"]
+                       "--devkitpro", str(devkit.resolve())]
+            if update_folder is None:
+                command.extend(("--game", str(game.resolve()), "--overclock", overclock))
+            else:
+                command.extend(("--update", str(update_folder)))
             with (OUT / "installer.log").open("w", encoding="utf-8") as log:
                 with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       text=True, errors="replace", creationflags=subprocess.CREATE_NO_WINDOW) as process:
@@ -423,11 +456,15 @@ class RingInstaller:
         self.busy = False
         if code == 0:
             self.round = len(ROUNDS)
-            self.say("Your Switch build is ready",
-                     "Copy the switch folder to the root of your SD card. For all 4 CPU cores, make the HOME menu "
-                     "icon next: the steps are in the build log.", GOLD)
-            self.append("\nOptional, recommended: a HOME menu icon gives the game all 4 CPU cores.\n"
-                        + FORWARDER_GUIDE.split("\n\n", 1)[1])
+            if self.update_folder is not None:
+                self.say("Your SD card is updated", "Eject the SD card in Windows, then start FightingNX on your Switch.",
+                         GOLD)
+            else:
+                self.say("Your Switch build is ready",
+                         "Copy the switch folder to the root of your SD card. For all 4 CPU cores, make the HOME menu "
+                         "icon next: the steps are in the build log.", GOLD)
+                self.append("\nOptional, recommended: a HOME menu icon gives the game all 4 CPU cores.\n"
+                            + FORWARDER_GUIDE.split("\n\n", 1)[1])
             ring_bell(3)
             self.rope_kick = time.monotonic()
         else:

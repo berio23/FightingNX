@@ -1,11 +1,13 @@
 """Local FightingNX build steps used by the Windows installer."""
 
 import argparse
+import filecmp
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -72,6 +74,15 @@ def validate_game(game):
     except struct.error as error:
         raise ValueError("The selected default.xex has an incomplete header.") from error
     raise ValueError("This build supports Fight Night Champion media 2DC50868, version 0.0.0.3.")
+
+
+def installed_folder(path):
+    """Resolve the SD root, switch folder, or installed FightingNX folder."""
+    for candidate in (path, path / "fnc-nx", path / "switch/fnc-nx"):
+        if (candidate / "fnc-nx.nro").is_file():
+            validate_game(candidate / "game_root")
+            return candidate.resolve()
+    raise ValueError("Select the SD card or the switch/fnc-nx folder containing fnc-nx.nro.")
 
 
 def run(*args, env=None, cwd=ROOT):
@@ -182,20 +193,29 @@ def pack_environment(env, devkit):
     return env
 
 
-def link_game(game, env):
+def link_game(game, env, *, updating=False):
     assets = ROOT / "assets"
     assets.mkdir(exist_ok=True)
     linked = assets / "game_root"
-    if linked.exists():
-        if not linked.samefile(game):
-            raise ValueError("This checkout already uses another game folder. Use a fresh checkout for a different dump.")
-        return
     if os.path.lexists(linked):
-        raise ValueError("assets/game_root is a broken link. Use a fresh checkout or fix the link.")
+        if linked.exists() and linked.samefile(game):
+            return linked
+        if linked.exists() and not updating:
+            raise ValueError("This checkout already uses another game folder. Use a fresh checkout or fix assets/game_root.")
+        xex = linked / "default.xex"
+        if xex.is_file() and filecmp.cmp(xex, game / "default.xex", shallow=False):
+            return linked
+        if linked.lstat().st_reparse_tag != stat.IO_REPARSE_TAG_MOUNT_POINT:
+            raise ValueError("assets/game_root is not an installer junction. Use a fresh checkout for this update.")
+        stamp = OUT / "codegen.ok"
+        if stamp.is_file() and stamp.stat().st_size == 0:
+            stamp.unlink()  # Older stamps only tracked when the original input was last modified.
+        linked.rmdir()  # Removes the junction itself, even if its old target is gone.
     env.update(FNC_INSTALL_GAME=str(game), FNC_INSTALL_LINK=str(linked))
     run("powershell.exe", "-NoProfile", "-Command",
         "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction "
         "-Path $env:FNC_INSTALL_LINK -Target $env:FNC_INSTALL_GAME | Out-Null", env=env)
+    return linked
 
 
 def install_dxc():
@@ -314,7 +334,7 @@ def script(name, *args, env):
     run(sys.executable, ROOT / "tools" / name, *args, env=env)
 
 
-def prepare(game, env):
+def prepare(game, env, *, updating=False):
     stage("Preparing build dependencies")
     if not (ROOT / "sdk/thirdparty/glslang/CMakeLists.txt").is_file():
         if TOOLS:
@@ -322,7 +342,7 @@ def prepare(game, env):
         else:
             script("fetch_thirdparty.py", env=env)
     install_dxc()  # from the tools pack when there is one, else downloaded
-    link_game(game, env)
+    linked_game = link_game(game, env, updating=updating)
     stage("Recompiling your game")
     host = OUT / "host"
     common = ("-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
@@ -336,10 +356,17 @@ def prepare(game, env):
         generator = ROOT / "sdk/out/win-amd64/rexglue.exe"
     generated = ROOT / "app/generated/rexglue.cmake"
     stamp = OUT / "codegen.ok"
-    inputs = (generator, game / "default.xex", ROOT / "app/fnc_manifest.toml",
+    xex = linked_game / "default.xex"
+    xex_hash = hashlib.sha256(xex.read_bytes()).hexdigest()
+    previous_hash = stamp.read_text(encoding="ascii").strip() if stamp.is_file() else ""
+    inputs = (generator, ROOT / "app/fnc_manifest.toml",
               ROOT / "app/overrides.toml", ROOT / "app/perf_overrides.toml",
               ROOT / "app/codegen_flavor.toml", ROOT / "tools/post_codegen.py")
+    xex_changed = previous_hash != xex_hash if previous_hash else (
+        not stamp.is_file() or xex.stat().st_mtime > stamp.stat().st_mtime
+    )
     if (not generated.is_file() or not stamp.is_file()
+            or xex_changed
             or any(path.stat().st_mtime > stamp.stat().st_mtime for path in inputs)):
         # The post-codegen steps rewrite the generated files in place and are not safe to run twice on them: a run
         # stopped half way (the window closed, the PC out of memory) left a tree the next run failed on
@@ -349,7 +376,12 @@ def prepare(game, env):
         shutil.rmtree(ROOT / "app/generated", ignore_errors=True)
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             ROOT / "tools/codegen.ps1", "-Rexglue", generator, "-Flavor", "optimised", env=env)
-        stamp.touch()
+        stamp.write_text(xex_hash, encoding="ascii")
+    elif not previous_hash:
+        # Preserve the old stamp's mtime so migration does not hide a changed build input.
+        original_time = stamp.stat()
+        stamp.write_text(xex_hash, encoding="ascii")
+        os.utime(stamp, ns=(original_time.st_atime_ns, original_time.st_mtime_ns))
     SHADERS.mkdir(parents=True, exist_ok=True)
     if TOOLS:
         return  # the PC project only builds XenosRecomp, which the pack has
@@ -570,14 +602,14 @@ def host_shader_tools(devkit, env):
         compile_target(uam, "uam_tool", env=compile_env)
 
 
-def shader_fingerprint(paths):
+def shader_fingerprint(paths, *, relative_to=None):
     digest = hashlib.sha256()
     for path in paths:
         file_digest = hashlib.sha256()
         with path.open("rb") as source:
             for block in iter(lambda: source.read(1024 * 1024), b""):
                 file_digest.update(block)
-        digest.update(os.fsencode(path))
+        digest.update(os.fsencode(path.relative_to(relative_to) if relative_to else path))
         digest.update(b"\0")
         digest.update(file_digest.digest())
     return digest.hexdigest()
@@ -595,8 +627,8 @@ def shader_package(game, devkit, env):
         decoder_inputs = (ROOT / "tools/lzxdec/lzxdec.c", mspack / "lzxd.c", *sorted(mspack.glob("*.h")))
     xenos_dir = ROOT / "app/thirdparty/reblue-XenosRecomp"
     shader_header = xenos_dir / "XenosRecomp/shader_common.h"
+    archives = sorted((game / "databigs").rglob("*.big"))
     inputs = (
-        *sorted((game / "databigs").rglob("*.big")),
         *decoder_inputs, recompiler, shader_header, Path(env["FNC_ZSTD"]),
         xenos_dir / "thirdparty/dxc-bin/bin/x64/dxcompiler.dll",
         ROOT / "out/deko3d_tools/spirv-cross-build/spirv-cross.exe",
@@ -612,7 +644,8 @@ def shader_package(game, devkit, env):
         "shader_cache_switch.cpp", "spirv_cache.zst", "deko3d_glsl_switch.cpp", "deko3d_glsl.bin",
     ))
     stamp = OUT / "shaders.sha256"
-    fingerprint = shader_fingerprint(inputs)
+    # SD drive letters and the PC dump's folder can differ even when their archives are identical.
+    fingerprint = shader_fingerprint(archives, relative_to=game) + shader_fingerprint(inputs)
     if stamp.is_file() and all(path.is_file() for path in outputs):
         if stamp.read_text(encoding="utf-8") == fingerprint + shader_fingerprint(outputs):
             stage("Reusing the local Switch shaders")
@@ -664,49 +697,69 @@ def package(game, nro, overclock=None):
             copied = Path(temporary) / "game_root"
             shutil.copytree(game, copied)
             copied.rename(game_dest)
-    # Always write the current config: keeping an older one left players on settings later releases changed (no
-    # fnc_sim_priority, simulation_rate 43), and the game ran slow (issue #7). The game never writes this file:
-    # the mod menu's and installer's choices live in FNCReborn.toml. An edited one is kept as fnc-nx.toml.old.
-    config = dest / "fnc-nx.toml"
-    shipped = ROOT / "app/fnc-nx-switch.toml"
-    if config.exists() and config.read_bytes() != shipped.read_bytes():
-        config.replace(dest / "fnc-nx.toml.old")
-    shutil.copyfile(shipped, config)
+    install_app(dest, nro)
     if overclock is not None:
         save_setting(dest / "FNCReborn.toml", "fnc_overclock", "true" if overclock else "false")
-    staged = dest / "fnc-nx.nro.tmp"
-    shutil.copyfile(nro, staged)
-    staged.replace(dest / "fnc-nx.nro")
     # The 4-core HOME menu icon: Sphaira to make it, and the steps next to the game.
     fetch_sphaira(SD_ROOT)
     (dest / "HOME-MENU-ICON.txt").write_text(FORWARDER_GUIDE, encoding="utf-8")
 
 
+def install_app(dest, nro):
+    # Stage both files on the destination drive before replacing anything. Keep the mod menu's settings in
+    # FNCReborn.toml and back up a differing fnc-nx.toml, which contains build defaults.
+    config = dest / "fnc-nx.toml"
+    shipped = ROOT / "app/fnc-nx-switch.toml"
+    with tempfile.TemporaryDirectory(dir=dest, prefix="update-") as folder:
+        staging = Path(folder)
+        staged_nro = staging / "fnc-nx.nro"
+        staged_config = staging / "fnc-nx.toml"
+        shutil.copyfile(nro, staged_nro)
+        shutil.copyfile(shipped, staged_config)
+        if config.exists() and config.read_bytes() != staged_config.read_bytes():
+            backup = staging / "fnc-nx.toml.old"
+            shutil.copyfile(config, backup)
+            backup.replace(dest / backup.name)
+        staged_nro.replace(dest / staged_nro.name)
+        staged_config.replace(config)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("build",))
-    parser.add_argument("--game", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--game", type=Path)
+    source.add_argument("--update", type=Path, help="Update the FightingNX folder on an existing SD card")
     parser.add_argument("--devkitpro", required=True, type=Path)
     parser.add_argument("--overclock", choices=("on", "off"), default="on",
                         help="CPU 1785 / GPU 768 / memory 1600 MHz while the game runs (the mod menu switches it)")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("The FightingNX installer requires Windows.")
-    game, devkit = args.game.resolve(), args.devkitpro.resolve()
+    devkit = args.devkitpro.resolve()
     # out\installer\ holds the build's stamps; the tool build used to create it on the way (sandbox, 2026-11-30).
     OUT.mkdir(parents=True, exist_ok=True)
     try:
-        validate_game(game)
+        dest = installed_folder(args.update) if args.update is not None else None
+        if dest is None:
+            game = args.game.resolve()
+            validate_game(game)
+        else:
+            game = dest / "game_root"
         stage("Checking your build tools")
         env = build_environment(devkit)
-        prepare(game, env)
+        prepare(game, env, updating=dest is not None)
         shader_package(game, devkit, env)
         stage("Building the Switch app")
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             ROOT / "tools/win/build_switch.ps1", "-BuildDir", OUT / "switch",
             "-NoNvk", "-Jobs", JOBS, "-LtoJobs", LTO_JOBS, env=env)
         stage("Preparing the SD card folder")
-        package(game, OUT / "switch/sa2.nro", overclock=args.overclock == "on")
+        nro = OUT / "switch/sa2.nro"
+        if dest is None:
+            package(game, nro, overclock=args.overclock == "on")
+        else:
+            install_app(dest, nro)
         stage("Switch folder ready")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"\n{error}\n")

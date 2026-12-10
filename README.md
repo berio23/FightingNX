@@ -80,9 +80,10 @@ Atmosphère and about 8 GB free on its SD card.
 5. **On the Switch, hold R while starting any game** to open the Homebrew Menu, and start **FightingNX**. (The
    album doesn't give it enough memory.)
 
-When updating an existing checkout, run the installer in the same folder. It reuses the locally generated shaders
-when the game archives and shader tools match. The updated `fnc-nx.nro` and `fnc-nx.toml` are in `switch/fnc-nx/`
-in the installer output.
+When updating, run the latest installer in your existing PC checkout to reuse its build cache. Connect the SD
+card and click **Update from SD…**. Select the SD card or its `switch/fnc-nx` folder. This uses the game already
+on the card and replaces `fnc-nx.nro` and `fnc-nx.toml` there. Saves, DLC and mod menu settings stay on the card.
+If you deleted the PC checkout or build cache, the installer rebuilds the missing files locally.
 
 ### Then: the HOME menu icon, for all 4 CPU cores
 
