@@ -319,8 +319,59 @@ Notes:
   emuMMC that you keep offline from Nintendo.
 """
 
+def remove_tree(path):
+    # The extended-length prefix: a checkout moved to a longer path can hold build files past 260 characters.
+    if sys.platform != "win32":
+        shutil.rmtree(path)
+        return
+    full = str(Path(path).resolve())
+    if not full.startswith("\\\\?\\"):
+        full = "\\\\?\\UNC\\" + full[2:] if full.startswith("\\\\") else "\\\\?\\" + full
+    shutil.rmtree(full)
+
+
+def _cache_value(lines, name):
+    for line in lines:
+        if line.startswith(name + ":") and "=" in line:
+            return line.split("=", 1)[1].strip()
+    return None
+
+
+def clear_moved_cmake_build(build_dir):
+    """Start a CMake build folder over when its cache was made in another folder.
+
+    CMake writes absolute paths into the cache and the Ninja files, so a checkout moved or copied elsewhere cannot
+    use its build folders. CMake then stops with "The current CMakeCache.txt directory ... is different than the
+    directory ... where CMakeCache.txt was created" (issue #10: Desktop to Downloads). Its build commands name the
+    old paths, so Ninja would compile everything again anyway: the folder is set up again from the start.
+    """
+    build_dir = Path(build_dir)
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return False
+    try:
+        lines = cache.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    made_in = _cache_value(lines, "CMAKE_CACHEFILE_DIR")
+    source = _cache_value(lines, "CMAKE_HOME_DIRECTORY")
+    if not made_in:
+        return False
+    try:
+        # CMake's own check (cmCacheManager): the same file, so another spelling of this path still matches.
+        same_folder = os.path.samefile(Path(made_in) / "CMakeCache.txt", cache)
+    except OSError:
+        same_folder = False  # the old folder is gone: the checkout was moved
+    if same_folder and (not source or (Path(source) / "CMakeLists.txt").is_file()):
+        return False
+    print(f"{build_dir} was set up in {made_in}: this copy of FightingNX was moved or copied since. "
+          "CMake cannot use a build folder from another place, so it starts over.", flush=True)
+    remove_tree(build_dir)
+    return True
+
 
 def cmake(source, build, *options, env):
+    clear_moved_cmake_build(build)
     run("cmake", "-S", source, "-B", build, "-G", "Ninja",
         "-DCMAKE_BUILD_TYPE=Release", *options, env=env)
 
@@ -416,7 +467,7 @@ def _clear_stale_cmake_cache(build_dir, cxx_compiler):
     configured = [line.split("=", 1)[1] for line in lines if line.startswith("CMAKE_CXX_COMPILER:") and "=" in line]
     if configured and Path(configured[0]).as_posix().lower() == Path(cxx_compiler).as_posix().lower():
         return
-    shutil.rmtree(build_dir)
+    remove_tree(build_dir)
 
 
 def _write_uam_win32_includes(include_dir):
@@ -751,6 +802,8 @@ def main():
         prepare(game, env, updating=dest is not None)
         shader_package(game, devkit, env)
         stage("Building the Switch app")
+        if clear_moved_cmake_build(OUT / "switch"):
+            print("The Switch app is compiled from the start again: this takes as long as the first build.", flush=True)
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             ROOT / "tools/win/build_switch.ps1", "-BuildDir", OUT / "switch",
             "-NoNvk", "-Jobs", JOBS, "-LtoJobs", LTO_JOBS, env=env)
