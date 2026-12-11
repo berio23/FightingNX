@@ -394,6 +394,65 @@ def clear_moved_cmake_build(build_dir):
     return True
 
 
+def _is_junction(path):
+    try:
+        return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except (OSError, AttributeError):
+        return False
+
+
+def stable_checkout():
+    """A path for this copy of FightingNX that stays the same when the copy is moved (issue #10).
+
+    A junction, %LOCALAPPDATA%\\FightingNX\\checkout, pointed at this copy. The Switch app is built through it, so the
+    paths CMake and Ninja keep are the junction's: after the copy is moved (Downloads to Desktop) or replaced by a new
+    download, the junction is pointed at it again and Ninja compiles only what changed, instead of the hours of a
+    first build. None when no junction can be made (then the build uses the copy's own path, as before).
+    """
+    if sys.platform != "win32" or not os.environ.get("LOCALAPPDATA"):
+        return None
+    link = Path(os.environ["LOCALAPPDATA"]) / "FightingNX" / "checkout"
+    try:
+        if os.path.lexists(link):
+            if not _is_junction(link):
+                print(f"{link} is not a junction made by FightingNX, so it is left alone.", flush=True)
+                return None
+            try:
+                if os.path.samefile(link, ROOT):
+                    return link
+            except OSError:
+                pass  # it points at a copy that is gone
+            os.rmdir(link)  # removes the junction only, never the folder it pointed at
+        link.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(ROOT)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.path.samefile(link, ROOT):
+            return link
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    print(f"Could not make the junction {link}; the Switch app is built at this copy's own path.", flush=True)
+    return None
+
+
+def switch_build_root():
+    """The path of this copy the Switch app is built through (see stable_checkout).
+
+    A build folder already set up at the copy's own path, and still there, keeps that path: changing the path in the
+    build commands would compile everything once more. Every other build (a new one, or one started over because the
+    copy moved) goes through the junction.
+    """
+    cache = OUT / "switch" / "CMakeCache.txt"
+    if cache.is_file():
+        try:
+            lines = cache.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        made_in = _cache_value(lines, "CMAKE_CACHEFILE_DIR")
+        if made_in and os.path.normcase(os.path.normpath(made_in)) == os.path.normcase(os.path.normpath(OUT / "switch")):
+            return ROOT
+    return stable_checkout() or ROOT
+
+
 def cmake(source, build, *options, env):
     clear_moved_cmake_build(build)
     run("cmake", "-S", source, "-B", build, "-G", "Ninja",
@@ -827,10 +886,14 @@ def main():
         prepare(game, env, updating=dest is not None)
         shader_package(game, devkit, env)
         stage("Building the Switch app")
+        # The junction is pointed at this copy first: a build made through it is then this copy's, not a moved one.
+        build_root = switch_build_root()
         if clear_moved_cmake_build(OUT / "switch"):
-            print("The Switch app is compiled from the start again: this takes as long as the first build.", flush=True)
+            print("The Switch app is compiled from the start again: this takes as long as the first build."
+                  + (" Later moves of this folder only compile what changed." if build_root != ROOT else ""),
+                  flush=True)
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-            ROOT / "tools/win/build_switch.ps1", "-BuildDir", OUT / "switch",
+            build_root / "tools/win/build_switch.ps1", "-BuildDir", build_root / OUT.relative_to(ROOT) / "switch",
             "-NoNvk", "-Jobs", JOBS, "-LtoJobs", LTO_JOBS, env=env)
         stage("Preparing the SD card folder")
         nro = OUT / "switch/sa2.nro"

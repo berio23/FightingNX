@@ -210,7 +210,24 @@ function Update-Setup {
             if ($rel -match '(^|/)\.\.(/|$)') { continue }
             $dest = Join-Path $root ($rel -replace '/', '\')
             New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
+            # Only files whose bytes changed are written, and they get the current time. The ZIP gives every file the
+            # commit's time: written over unchanged files, that made each update look like a change to every source,
+            # so the Switch app was compiled from the start again (hours). Unchanged files keep their time, and Ninja
+            # compiles only what this update changed (issue #10).
+            $stream = $entry.Open()
+            try { $bytes = New-Object byte[] $entry.Length; $read = 0
+                  while ($read -lt $bytes.Length) { $n = $stream.Read($bytes, $read, $bytes.Length - $read); if ($n -le 0) { break }; $read += $n } }
+            finally { $stream.Dispose() }
+            if ($read -ne $bytes.Length) { throw "$rel is shorter than the archive says" }
+            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (Get-Item -LiteralPath $dest).Length -eq $bytes.Length) {
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                $same = [Convert]::ToBase64String($sha.ComputeHash($bytes)) -eq
+                        [Convert]::ToBase64String($sha.ComputeHash([System.IO.File]::ReadAllBytes($dest)))
+                $sha.Dispose()
+                if ($same) { continue }
+            }
+            [System.IO.File]::WriteAllBytes($dest, $bytes)
+            (Get-Item -LiteralPath $dest).LastWriteTime = Get-Date
         }
     } catch {
         Fail "The update stopped halfway ($($_.Exception.Message)). Download the repository again (Code, Download ZIP) and run the new copy."
