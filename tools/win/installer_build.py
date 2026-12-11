@@ -319,6 +319,30 @@ Notes:
   emuMMC that you keep offline from Nintendo.
 """
 
+# Next to the game on the SD card (install_app), like the credit the game shows at startup and in its mod menu.
+CREDITS = """FightingNX: Fight Night Champion for Nintendo Switch
+====================================================
+
+A Switch port by berio23. The original, free and open source:
+https://github.com/berio23/FightingNX
+
+berio23 brought Fight Night Champion to the Switch: the port, its fixes, the performance and audio work, the mod
+menu and the Windows installer.
+
+Built on:
+- sa2-nx by ChanseyIsTheBest: the Switch SDK fork, tools and Renut integration (GPL-3.0)
+- FNC Reborn by Whompay: the game's function list, SDK patch and hooks (Apache-2.0)
+- the ReXGlue SDK, reNut by masterspike52, plume, XenosRecomp, libmspack and Dear ImGui
+- Sphaira by ITotalJustice makes the HOME menu icon
+
+Sharing FightingNX, a video or a build of it? Please credit berio23 and link the page above.
+
+FightingNX, Copyright (C) 2026 berio23. Free software under the GNU GPL-3.0.
+Fight Night Champion is a trademark of Electronic Arts. FightingNX is not affiliated with or endorsed by Electronic
+Arts, Microsoft or Nintendo.
+"""
+
+
 def remove_tree(path):
     # The extended-length prefix: a checkout moved to a longer path can hold build files past 260 characters.
     if sys.platform != "win32":
@@ -773,6 +797,7 @@ def install_app(dest, nro):
             backup.replace(dest / backup.name)
         staged_nro.replace(dest / staged_nro.name)
         staged_config.replace(config)
+    (dest / "CREDITS.txt").write_text(CREDITS, encoding="utf-8")
 
 
 def main():

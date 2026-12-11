@@ -549,9 +549,11 @@ void ReXApp::LaunchModule() {
     }
 
     OnPostLaunchModule(main_thread.get());
-    main_thread->Resume();
 
+    // fnc-nx (2026-12-11): the guest starts on the module thread, after OnBeforeGuestStart (which may wait).
     module_thread_ = std::thread([this, main_thread = std::move(main_thread)]() mutable {
+      OnBeforeGuestStart();
+      main_thread->Resume();
       main_thread->Wait(0, 0, 0, nullptr);
       OnGuestThreadExit(main_thread.get());
       REXLOG_INFO("Execution complete");

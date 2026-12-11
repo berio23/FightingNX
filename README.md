@@ -6,6 +6,8 @@
 
 ### Fight Night Champion, recompiled for the Nintendo Switch.
 
+**A Switch port by [berio23](https://github.com/berio23).**
+
 Fights at up to 60 fps, the full arena crowd, clean audio, and a mod menu of its own.
 
 Not an emulator: the Xbox 360 game's code is translated to native ARM64 ahead of time, on your own PC, from your own
@@ -118,6 +120,7 @@ Your choices are kept after a restart.
 | **Unlock all** | Every fighter and arena selectable in Fight Now while it is on. Your save is never changed. |
 | **Overclock** | CPU 1785, GPU 768 and memory 1600 MHz while the game runs. |
 | **4-core guide** | The HOME menu icon, step by step (D-pad left and right to turn the pages). |
+| **Credits** | Who made FightingNX and what it is built on. |
 
 Mod menu by [berio23](https://github.com/berio23).
 
@@ -218,6 +221,19 @@ attach the console log. Keep changes focused, with before-and-after measurements
 commit or upload game files, extracted assets, shaders, built NROs or save files.
 
 ## Credits and licences
+
+**FightingNX is a port by [berio23](https://github.com/berio23)**: Fight Night Champion brought to the Switch, its
+fixes, the performance and audio work, the mod menu and the Windows installer. The game opens with berio23's intro
+(a few seconds with its own music and this page's address, before EA's logos), names berio23 in the mod menu and on
+its Credits page, and the installer puts a `CREDITS.txt` next to it on the SD card.
+
+Sharing FightingNX, a video or a build of it? Please credit berio23 and link this page:
+<https://github.com/berio23/FightingNX>. Forks and rebuilds are welcome under the GPL-3.0, which requires them to keep
+the copyright and licence notices and to mark their changes; please keep these credits too.
+
+FightingNX, Copyright © 2026 berio23. Free software under the GNU GPL-3.0 (see [`LICENSE`](LICENSE)).
+
+Built on:
 
 - [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx) by ChanseyIsTheBest: the Switch SDK fork, tools and the Renut
   integration this port is built on (GPL-3.0, see [`LICENSE`](LICENSE)).

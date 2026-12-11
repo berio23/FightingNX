@@ -168,6 +168,10 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// executing. The thread is suspended -- attach debuggers/monitors here.
   virtual void OnPostLaunchModule(system::XThread* thread) { (void)thread; }
 
+  /// fnc-nx (2026-12-11): called on the module thread (not the UI thread, which keeps drawing) right before the
+  /// main guest thread starts. May wait: the game starts when it returns (FightingNX's studio intro).
+  virtual void OnBeforeGuestStart() {}
+
   /// Called when the main guest thread exits. The runtime is still alive.
   /// Use for cleanup that depends on runtime resources.
   virtual void OnGuestThreadExit(system::XThread* thread) { (void)thread; }

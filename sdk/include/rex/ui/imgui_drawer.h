@@ -63,6 +63,9 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
 
   void Draw(UIDrawContext& ui_draw_context) override;
 
+  // fnc-nx (2026-12-11): for a dialog's own textures (CreateTexture, on the UI thread); null before a presenter.
+  ImmediateDrawer* immediate_drawer() const { return immediate_drawer_; }
+
  protected:
   void OnKeyDown(KeyEvent& e) override;
   void OnKeyUp(KeyEvent& e) override;

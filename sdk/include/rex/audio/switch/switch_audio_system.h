@@ -71,6 +71,9 @@ class SwitchAudioSystem final : public AudioSystem {
                         AudioDriver** out_driver) override;
   void DestroyDriver(AudioDriver* driver) override;
 
+  // fnc-nx (2026-12-11): opens the output now if no driver has yet (the host app's intro sound, host_mix.h).
+  bool EnsureOutput();
+
  private:
   // Holds libnx types, which stay out of this header: switch.h declares global
   // Thread, Mutex and Event types.
@@ -88,6 +91,8 @@ class SwitchAudioSystem final : public AudioSystem {
   bool dump_written_ = false;
 
   std::unique_ptr<Output> output_;
+  // fnc-nx (2026-12-11): the first driver and the host app's intro may both open the output.
+  std::mutex output_start_mutex_;
   // Guards drivers_. Held while mixing, so DestroyDriver never races a mix.
   std::mutex drivers_mutex_;
   std::vector<SwitchAudioDriver*> drivers_;

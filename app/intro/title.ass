@@ -1,0 +1,22 @@
+[Script Info]
+; The studio intro's title (tools/make_intro.py burns it into the frames). Fonts: Cormorant Infant SemiBold and
+; Montserrat Light (SIL Open Font License).
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Title,Cormorant Infant SemiBold,82,&H0050B8E2,&H000000FF,&H0030A0D8,&H00000000,0,0,0,0,100,100,22,0,1,0,0,8,0,0,0,1
+Style: Glow,Cormorant Infant SemiBold,82,&HA050B8E2,&H000000FF,&HA050B8E2,&H00000000,0,0,0,0,100,100,22,0,1,3,0,8,0,0,0,1
+Style: Link,Montserrat Regular,44,&H0050B8E2,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,3,0,1,0,0,8,0,0,0,1
+Style: Sub,Montserrat Regular,34,&H00F2EEE8,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,9,0,1,0,0,8,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:02.80,0:00:07.00,Glow,,0,0,0,,{\pos(960,876)\blur8\fad(900,0)}BERIO23
+Dialogue: 1,0:00:02.80,0:00:07.00,Title,,0,0,0,,{\pos(960,876)\blur0.6\fad(900,0)}BERIO23
+Dialogue: 1,0:00:03.30,0:00:04.75,Sub,,0,0,0,,{\pos(960,982)\fad(500,350)}FIGHT NIGHT CHAMPION  \h·\h  SWITCH PORT
+Dialogue: 1,0:00:04.65,0:00:07.00,Link,,0,0,0,,{\pos(960,978)\fad(450,0)}github.com/berio23/FightingNX

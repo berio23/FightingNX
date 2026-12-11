@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "fnc/fnc_intro.h"
 #include "fnc/fnc_mod_menu.h"
 #include <atomic>
 #include <chrono>
@@ -133,6 +134,9 @@ class FncApp : public rex::ReXApp {
       }
     }
   }
+
+  // fnc-nx (2026-12-11): the game starts after the studio intro (fnc/fnc_intro.h).
+  void OnBeforeGuestStart() override { fnc_intro::WaitBeforeGuestStart(); }
 
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
     if (window()) window()->SetTitle("fnc-nx (dev bench)");

@@ -61,6 +61,8 @@ set(SA2_SOURCES
     src/fnc/fnc_settings_menu.cpp
     src/fnc/fnc_fps_overlay.cpp
     src/fnc/fnc_mod_menu.cpp
+    # FightingNX's studio intro: app/intro/intro.fnxi (tools/make_intro.py), embedded (FNC_INTRO_PATH below).
+    src/fnc/fnc_intro.cpp
     src/sa2_dlc.cpp
     src/fnc/fnc_sampler.cpp
     # Video recordings of the game image for testing (cvar sa2_video_s; tools/make_video.sh makes the MP4).
@@ -130,6 +132,13 @@ else()
     add_executable(sa2 ${SA2_SOURCES})
 endif()
 
+# fnc-nx (2026-12-11): the studio intro (src/fnc/fnc_intro.cpp). The Switch build embeds it with .incbin (rebuilt when
+# it changes); the PC dev bench reads it from the source tree.
+set(FNC_INTRO_FILE "${CMAKE_CURRENT_SOURCE_DIR}/intro/intro.fnxi")
+set_source_files_properties(src/fnc/fnc_intro.cpp PROPERTIES
+    COMPILE_DEFINITIONS "FNC_INTRO_PATH=\"${FNC_INTRO_FILE}\""
+    OBJECT_DEPENDS "${FNC_INTRO_FILE}")
+
 # Link the SDK. Stage 1 draws with ReXGlue's Xenos GPU emulation; the native renderer replaces it later.
 rexglue_setup_target(sa2 GPU_PLUGINS xenos)
 # An emulator (Ryujinx) starts NROs without argv[0]: the SDK then takes the NRO's usual place on the SD for its folder
@@ -150,6 +159,8 @@ if(REXGLUE_SWITCH_NO_NVK AND NOT SA2_RENUT_RENDERER)
 endif()
 if(SA2_RENUT_RENDERER)
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sa2_renut_gpu.cmake")
+    # fnc-nx (2026-12-11): the studio intro's frames and song are zstd (src/fnc/fnc_intro.cpp).
+    target_link_libraries(sa2 PRIVATE renut_zstd)
 endif()
 
 option(FNC_NATIVE_RENDERER_GLUE "Build sa2-nx's native renderer glue (stage 2, FNC addresses needed first)" OFF)

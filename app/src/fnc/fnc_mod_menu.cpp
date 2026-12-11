@@ -1,5 +1,6 @@
 #include "fnc/fnc_mod_menu.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include <rex/platform.h>
 #include <rex/ui/imgui_dialog.h>
 
+#include "fnc/fnc_intro.h"
 #include "fnc/fnc_mod_menu_input.h"
 
 REXCVAR_DECLARE(double, fnc_frame_rate);
@@ -55,7 +57,13 @@ namespace {
 
 // Unlock all: the boxer lock check and the arena list are hooked in fnc_hooks.cpp (docs/fnc/unlock-all.md); the
 // select screens read them when they open, so a change shows the next time Fight Now's roster opens.
-enum LineId { kFrameRate, kCrowd, kUnlockAll, kOverclock, kGuide, kClose, kLineCount };
+enum LineId { kFrameRate, kCrowd, kUnlockAll, kOverclock, kGuide, kCredits, kClose, kLineCount };
+
+// fnc-nx (2026-12-10): the credits. FightingNX is ported by berio23; copies of it keep saying so: at startup (the
+// credit card at the bottom of the screen), in the menu's title and footer, on the Credits page and in the log.
+constexpr const char* kPortedBy = "Switch port by berio23";
+constexpr const char* kHome = "github.com/berio23/FightingNX";
+std::atomic<bool> g_credits{false};  // the Credits page is shown instead of the menu's lines
 
 // fnc-nx (2026-11-30): the 4-core guide, pages to click through (D-pad left / right or A, B back to the menu). Each
 // page shows its steps as a row of chips: "@X" a controller button drawn as a round button, anything else a menu
@@ -151,6 +159,11 @@ void Activate(int line) {
       g_gate.set_b_is_back(true);
       REXLOG_INFO("[mod menu] 4-core guide opened");
       break;
+    case kCredits:
+      g_credits.store(true, std::memory_order_relaxed);
+      g_gate.set_b_is_back(true);
+      REXLOG_INFO("[mod menu] credits opened");
+      break;
     case kClose:
       g_gate.Close();
       g_open.store(false, std::memory_order_release);
@@ -168,8 +181,20 @@ void Filter(uint32_t user_index, rex::input::X_INPUT_STATE* state) {
     g_selection.store(0, std::memory_order_relaxed);
     REXLOG_INFO("[mod menu] opened");
   }
-  if (s.just_opened)
+  if (s.just_opened) {
     g_guide_page.store(-1, std::memory_order_relaxed);
+    g_credits.store(false, std::memory_order_relaxed);
+  }
+  if (g_credits.load(std::memory_order_relaxed) && g_gate.open()) {
+    // The Credits page: A or B goes back to the menu's lines.
+    if (s.action == Action::Activate || s.action == Action::Back) {
+      g_credits.store(false, std::memory_order_relaxed);
+      g_gate.set_b_is_back(false);
+    }
+    s.action = Action::None;
+  } else if (!g_gate.open()) {
+    g_credits.store(false, std::memory_order_relaxed);
+  }
   if (const int page = g_guide_page.load(std::memory_order_relaxed); page >= 0 && g_gate.open()) {
     switch (s.action) {
       case Action::Left:
@@ -246,6 +271,8 @@ Line GetLine(int i) {
       return {"Overclock", REXCVAR_GET(fnc_overclock) ? "On" : "Off"};
     case kGuide:
       return {"4-core guide", "(i)"};
+    case kCredits:
+      return {"Credits", "(i)"};
     default:
       return {"Close", ""};
   }
@@ -292,13 +319,20 @@ class MenuDialog : public rex::ui::ImGuiDialog {
       ImGui::End();
       return;
     }
+    if (g_credits.load(std::memory_order_relaxed)) {
+      ImGui::SetNextWindowSize(ImVec2(1040.0f, 560.0f));
+      if (ImGui::Begin("FightingNX credits", nullptr, flags))
+        DrawCredits();
+      ImGui::End();
+      return;
+    }
     // Sized for the 720p handheld screen: the SDK's ImGui font is small, so everything is drawn at twice its size.
     if (ImGui::Begin("FightingNX mod menu", nullptr, flags | ImGuiWindowFlags_AlwaysAutoResize)) {
       ImGui::SetWindowFontScale(2.4f);
       ImGui::TextColored(kGold, "FightingNX");
       ImGui::SetWindowFontScale(1.4f);
       ImGui::SameLine();
-      ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "  mod menu by berio23");
+      ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "  %s", kPortedBy);
       ImGui::Separator();
       ImGui::SetWindowFontScale(2.0f);
       for (int i = 0; i < LineCount(); ++i) {
@@ -316,6 +350,7 @@ class MenuDialog : public rex::ui::ImGuiDialog {
         ImGui::Separator();
       }
       ImGui::TextUnformatted("D-pad: select    A: change    B: close");
+      ImGui::TextColored(ImVec4(0.6f, 0.6f, 0.6f, 1.0f), "%s", kHome);
       ImGui::SetWindowFontScale(1.0f);
     }
     ImGui::End();
@@ -323,6 +358,55 @@ class MenuDialog : public rex::ui::ImGuiDialog {
 
  private:
   static constexpr ImVec4 kGold{1.0f, 0.85f, 0.2f, 1.0f};
+  static constexpr ImVec4 kGrey{0.7f, 0.7f, 0.7f, 1.0f};
+
+  static void DrawCredits() {
+    const float wrap = ImGui::GetWindowWidth() - 24.0f;
+    ImGui::SetWindowFontScale(2.5f);
+    ImGui::TextColored(kGold, "FightingNX");
+    ImGui::SetWindowFontScale(1.4f);
+    ImGui::SameLine();
+    ImGui::TextColored(kGrey, "  Fight Night Champion for Nintendo Switch");
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::SetWindowFontScale(2.2f);
+    ImGui::TextColored(kGold, "%s", kPortedBy);
+    ImGui::SetWindowFontScale(1.6f);
+    ImGui::PushTextWrapPos(wrap);
+    ImGui::TextUnformatted("Fight Night Champion brought to the Switch: the port, its fixes, the performance and audio "
+                           "work, this mod menu and the Windows installer.");
+    ImGui::PopTextWrapPos();
+    ImGui::TextColored(kGrey, "The original, free and open source: %s", kHome);
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::SetWindowFontScale(1.6f);
+    ImGui::TextColored(kGold, "Built on");
+    ImGui::SetWindowFontScale(1.4f);
+    ImGui::TextUnformatted("sa2-nx by ChanseyIsTheBest: the Switch SDK fork, tools and Renut integration");
+    ImGui::TextUnformatted("FNC Reborn by Whompay: the game's function list, SDK patch and hooks");
+    ImGui::TextUnformatted("ReXGlue SDK, reNut by masterspike52, plume, XenosRecomp, libmspack, Dear ImGui");
+    ImGui::TextUnformatted("Sphaira by ITotalJustice: the HOME menu icon");
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::SetWindowFontScale(1.3f);
+    ImGui::PushTextWrapPos(wrap);
+    ImGui::TextColored(kGrey, "Sharing FightingNX, a video or a build of it? Please credit berio23 and link %s.",
+                       kHome);
+    ImGui::TextColored(kGrey, "Fight Night Champion is a trademark of Electronic Arts. FightingNX is not affiliated "
+                              "with or endorsed by Electronic Arts, Microsoft or Nintendo.");
+    ImGui::PopTextWrapPos();
+
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 44.0f);
+    ImGui::Separator();
+    ImGui::SetWindowFontScale(1.4f);
+    ImGui::TextUnformatted("A or B: back to the menu");
+    ImGui::SetWindowFontScale(1.0f);
+  }
 
   // One chip of a page's path: "@X" a controller button (round; HOME a pill), "word @X" a word then a button,
   // anything else a menu entry (a box). Returns the width drawn.
@@ -416,10 +500,14 @@ class MenuDialog : public rex::ui::ImGuiDialog {
   }
 };
 std::unique_ptr<MenuDialog> g_dialog;
+
 }  // namespace
 
 void InstallDialog(rex::ui::ImGuiDrawer* drawer) {
-  if (!g_dialog)
+  if (!g_dialog) {
+    REXLOG_INFO("FightingNX: {} (https://{})", kPortedBy, kHome);
     g_dialog = std::make_unique<MenuDialog>(drawer);
+    fnc_intro::Install(drawer);  // fnc-nx (2026-12-11): the studio intro, before the game's logos
+  }
 }
 }  // namespace fnc_menu

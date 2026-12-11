@@ -9,10 +9,13 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
+
 #include <rex/assert.h>
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/audio_system.h>
 #include <rex/audio/flags.h>
+#include <rex/audio/host_mix.h>  // fnc-nx (2026-12-11)
 #include <rex/audio/xma/decoder.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
@@ -410,5 +413,23 @@ void AudioSystem::Resume() {
 
   xma_decoder_->Resume();
 }
+
+// fnc-nx (2026-12-11): the host app's own sound (rex/audio/host_mix.h).
+namespace {
+std::atomic<HostMixFn> g_host_mix{nullptr};
+std::atomic<bool> g_host_mix_output{false};
+std::atomic<bool (*)()> g_host_mix_starter{nullptr};
+}  // namespace
+
+void SetHostMixStarter(bool (*starter)()) { g_host_mix_starter.store(starter, std::memory_order_release); }
+bool StartHostMixOutput() {
+  const auto starter = g_host_mix_starter.load(std::memory_order_acquire);
+  return starter && starter();
+}
+
+void SetHostMix(HostMixFn fn) { g_host_mix.store(fn, std::memory_order_release); }
+HostMixFn GetHostMix() { return g_host_mix.load(std::memory_order_acquire); }
+void NoteHostMixOutputRunning() { g_host_mix_output.store(true, std::memory_order_release); }
+bool HostMixActive() { return g_host_mix_output.load(std::memory_order_acquire); }
 
 }  // namespace rex::audio

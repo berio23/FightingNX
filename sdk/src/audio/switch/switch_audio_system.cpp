@@ -21,6 +21,7 @@
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
 #include <rex/audio/flags.h>
+#include <rex/audio/host_mix.h>  // fnc-nx (2026-12-11)
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
@@ -287,11 +288,29 @@ std::unique_ptr<AudioSystem> SwitchAudioSystem::Create(
   return std::make_unique<SwitchAudioSystem>(function_dispatcher);
 }
 
+namespace {
+// fnc-nx (2026-12-11): the system rex::audio::StartHostMixOutput opens (host_mix.h).
+std::atomic<SwitchAudioSystem*> g_host_mix_system{nullptr};
+}  // namespace
+
 SwitchAudioSystem::SwitchAudioSystem(runtime::FunctionDispatcher* function_dispatcher)
-    : AudioSystem(function_dispatcher) {}
+    : AudioSystem(function_dispatcher) {
+  g_host_mix_system.store(this, std::memory_order_release);
+  rex::audio::SetHostMixStarter([] {
+    SwitchAudioSystem* system = g_host_mix_system.load(std::memory_order_acquire);
+    return system && system->EnsureOutput();
+  });
+}
 
 SwitchAudioSystem::~SwitchAudioSystem() {
+  rex::audio::SetHostMixStarter(nullptr);
+  g_host_mix_system.store(nullptr, std::memory_order_release);
   StopOutput();
+}
+
+bool SwitchAudioSystem::EnsureOutput() {
+  std::lock_guard<std::mutex> guard(output_start_mutex_);
+  return output_ || StartOutput();
 }
 
 X_STATUS SwitchAudioSystem::CreateDriver([[maybe_unused]] size_t index,
@@ -300,7 +319,7 @@ X_STATUS SwitchAudioSystem::CreateDriver([[maybe_unused]] size_t index,
   assert_not_null(out_driver);
   // The device opens with the first client and then stays open, playing
   // silence while nobody renders.
-  if (!output_ && !StartOutput()) {
+  if (!EnsureOutput()) {
     return X_STATUS_UNSUCCESSFUL;
   }
   auto driver = new SwitchAudioDriver(memory_, semaphore,
@@ -498,6 +517,10 @@ bool SwitchAudioSystem::FillBuffer(size_t buffer_index) {
       }
     }
   }
+  // fnc-nx (2026-12-11): the host app's own sound (the studio intro), over the game's mix.
+  rex::audio::NoteHostMixOutputRunning();
+  if (const auto host_mix = rex::audio::GetHostMix())
+    host_mix(output.mix.data(), kBufferSamples);
   s16* samples = output.samples[buffer_index];
   bool pcm_nonzero = false;
   // How much the mix saturates before it is clipped (the crackling in handheld mode). Counting only.

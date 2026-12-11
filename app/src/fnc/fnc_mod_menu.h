@@ -1,6 +1,7 @@
 #pragma once
 // fnc-nx (2026-12-01): the mod menu. Hold Back ("−") 3 s: Frame rate 30/60, Crowd, Unlock all, Close. The fight
 // pauses while it is open (fnc_hooks.cpp reads IsOpen). Design: docs/superpowers/specs/2026-12-01-mod-menu-design.md.
+// InstallDialog also starts the studio intro (fnc_intro.h, 2026-12-11); the menu has a Credits page.
 namespace rex::ui {
 class ImGuiDrawer;
 }
