@@ -553,9 +553,8 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
   size_t n = 0;
   for (n = 0; n < descriptor.file_table_block_count; n++) {
     auto offset = BlockToOffsetSTFS(table_block_index);
-    rex::filesystem::Seek(file, offset, SEEK_SET);
-
-    if (fread(&directory, sizeof(StfsDirectoryBlock), 1, file) != 1) {
+    if (!rex::filesystem::Seek(file, offset, SEEK_SET) ||
+        fread(&directory, sizeof(StfsDirectoryBlock), 1, file) != 1) {
       REXFS_ERROR("ReadSTFS failed to read directory block at 0x{:X}", offset);
       return Error::kErrorReadError;
     }
@@ -572,11 +571,16 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
       if (dir_entry.directory_index == 0xFFFF) {
         parent_entry = root_entry;
       } else {
+        if (dir_entry.directory_index >= all_entries.size()) {
+          return Error::kErrorReadError;
+        }
         parent_entry = all_entries[dir_entry.directory_index];
       }
 
-      std::string name(reinterpret_cast<const char*>(dir_entry.name),
-                       dir_entry.flags.name_length & 0x3F);
+      if (!dir_entry.flags.name_length || dir_entry.flags.name_length > sizeof(dir_entry.name)) {
+        return Error::kErrorReadError;
+      }
+      std::string name(dir_entry.name, dir_entry.flags.name_length);
       auto entry = StfsContainerEntry::Create(this, parent_entry, name, &files_);
 
       if (dir_entry.flags.directory) {
@@ -609,6 +613,7 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
           entry->block_list_.push_back({0, offset, block_size});
           remaining_size -= block_size;
           auto block_hash = GetBlockHash(block_index);
+          if (!block_hash) return Error::kErrorReadError;
           block_index = block_hash->level0_next_block();
         }
 
@@ -619,7 +624,7 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
               "bytes missing)",
               name, dir_entry.length.get() - remaining_size, dir_entry.length.get(),
               remaining_size);
-          assert_always();
+          return Error::kErrorReadError;
         }
 
         // Check that the number of blocks retrieved from hash entries matches
@@ -637,6 +642,7 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
     }
 
     auto block_hash = GetBlockHash(table_block_index);
+    if (!block_hash) return Error::kErrorReadError;
     table_block_index = block_hash->level0_next_block();
     if (table_block_index == kEndOfChain) {
       break;
@@ -737,10 +743,9 @@ const StfsHashEntry* StfsContainerDevice::GetBlockHash(uint32_t block_index) {
             auto hash_offset_lv2 = BlockToHashBlockOffsetSTFS(block_index, 2);
 
             if (!cached_hash_tables_.count(hash_offset_lv2)) {
-              rex::filesystem::Seek(file, hash_offset_lv2 + secondary_table_offset, SEEK_SET);
-
               StfsHashTable table_lv2;
-              if (fread(&table_lv2, sizeof(StfsHashTable), 1, file) != 1) {
+              if (!rex::filesystem::Seek(file, hash_offset_lv2 + secondary_table_offset, SEEK_SET) ||
+                  fread(&table_lv2, sizeof(StfsHashTable), 1, file) != 1) {
                 REXFS_ERROR("GetBlockHash failed to read level2 hash table at 0x{:X}",
                             hash_offset_lv2 + secondary_table_offset);
                 return nullptr;
@@ -753,10 +758,9 @@ const StfsHashEntry* StfsContainerDevice::GetBlockHash(uint32_t block_index) {
             secondary_table_offset = record_data->levelN_active_index() ? kBlockSize : 0;
           }
 
-          rex::filesystem::Seek(file, hash_offset_lv1 + secondary_table_offset, SEEK_SET);
-
           StfsHashTable table_lv1;
-          if (fread(&table_lv1, sizeof(StfsHashTable), 1, file) != 1) {
+          if (!rex::filesystem::Seek(file, hash_offset_lv1 + secondary_table_offset, SEEK_SET) ||
+              fread(&table_lv1, sizeof(StfsHashTable), 1, file) != 1) {
             REXFS_ERROR("GetBlockHash failed to read level1 hash table at 0x{:X}",
                         hash_offset_lv1 + secondary_table_offset);
             return nullptr;
@@ -770,10 +774,9 @@ const StfsHashEntry* StfsContainerDevice::GetBlockHash(uint32_t block_index) {
       }
     }
 
-    rex::filesystem::Seek(file, hash_offset_lv0 + secondary_table_offset, SEEK_SET);
-
     StfsHashTable table_lv0;
-    if (fread(&table_lv0, sizeof(StfsHashTable), 1, file) != 1) {
+    if (!rex::filesystem::Seek(file, hash_offset_lv0 + secondary_table_offset, SEEK_SET) ||
+        fread(&table_lv0, sizeof(StfsHashTable), 1, file) != 1) {
       REXFS_ERROR("GetBlockHash failed to read level0 hash table at 0x{:X}",
                   (hash_offset_lv0 + secondary_table_offset));
       return nullptr;

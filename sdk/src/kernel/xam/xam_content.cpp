@@ -33,7 +33,9 @@ u32 XamContentGetLicenseMask_entry(mapped_u32 mask_ptr, mapped_void overlapped_p
   // Each bit in the mask represents a granted license. Available licenses
   // seems to vary from game to game, but most appear to use bit 0 to indicate
   // if the game is purchased or not.
-  *mask_ptr = REXCVAR_GET(license_mask);
+  const uint32_t mask = REXCVAR_GET(license_mask);
+  *mask_ptr = mask;
+  REXKRNL_INFO("[dlc] XamContentGetLicenseMask title mask {:08X}", mask);
 
   if (overlapped_ptr) {
     REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped_ptr.guest_address(),
@@ -218,6 +220,10 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
 
     if (license_mask_ptr && XSUCCEEDED(result)) {
       *license_mask_ptr = content_license;
+    }
+    if (content_data.content_type == XContentType::kMarketplaceContent && XSUCCEEDED(result)) {
+      REXKRNL_INFO("[dlc] root '{}' package mask {:08X}, requested by game: {}", root_name,
+                   content_license, license_mask_ptr ? "yes" : "no");
     }
 
     if (disposition_ptr) {
