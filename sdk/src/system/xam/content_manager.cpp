@@ -295,6 +295,20 @@ std::filesystem::path ContentManager::ResolvePackageHeaderPath(const std::string
          final_name;
 }
 
+uint32_t ContentManager::GetContentLicense(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) const {
+  uint32_t mask = 0;
+  auto file = rex::filesystem::OpenFile(
+      ResolvePackageHeaderPath(data.file_name(), xuid, kernel_state_->title_id(), data.content_type), "rb");
+  if (file) {
+    // WriteContentHeaderFile puts the mask behind the content data, and only if it is not 0.
+    if (fseek(file, sizeof(XCONTENT_AGGREGATE_DATA), SEEK_SET) != 0 || fread(&mask, sizeof(mask), 1, file) != 1) {
+      mask = 0;
+    }
+    fclose(file);
+  }
+  return mask;
+}
+
 std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device_id, uint64_t xuid,
                                                                  XContentType content_type,
                                                                  uint32_t title_id) {

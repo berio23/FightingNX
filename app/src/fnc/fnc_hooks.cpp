@@ -16,6 +16,7 @@
 #include <unordered_set>
 
 #include "fnc/fnc_mod_menu.h"
+#include "sa2_dlc.h"
 #include <rex/logging.h>
 #include <rex/ppc.h>
 
@@ -309,4 +310,56 @@ extern "C" void sub_82D9B338(PPCContext& __restrict ctx, uint8_t* base) {
   if (k <= 40 || k % 500 == 0)
     REXLOG_INFO("[mod menu] unlock all: boxer {} was locked, answered unlocked ({} answers)", id, k);
   ctx.r3.u64 = 1;
+}
+
+// fnc-nx (2026-12-13, issue #13, the Featherweight Pacquiao crash): sub_826BC6A8(name, length, out, size) copies the
+// file name without folder and extension from a path, searching back from its last character. sub_8248AF88 and others
+// call it with the name of each body part's effect, and pass 0 when a part has none (a boxer whose geometry or shader
+// files are not there, e.g. DLC boxers opened with fnc_unlock_all without their whole package). The search then starts
+// at 0 - 1 = 0xFFFFFFFF, above the start pointer 0, and reads it: a crash here and on the console. The name of a plain
+// effect is answered instead. Not an empty one: the callers build the name of the part's G-buffer shader from it, and a
+// missing "gp.fxo" makes the game show its dirty disc error and stop loading. player_leather has all the versions
+// (player_leather.fxo, _gp, _cm) and none of the callers treats its name specially.
+extern "C" void __imp__sub_826BC6A8(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_826BC6A8(PPCContext& __restrict ctx, uint8_t* base) {
+  if (ctx.r3.u32 != 0) [[likely]] {
+    __imp__sub_826BC6A8(ctx, base);
+    return;
+  }
+  static std::atomic<uint32_t> n{0};
+  if (n.fetch_add(1, std::memory_order_relaxed) < 8)
+    REXLOG_WARN("[fnc] a body part without an effect name: using player_leather (missing boxer files?)");
+  static constexpr char kPlainEffect[] = "player_leather";
+  if (ctx.r5.u32 != 0)
+    std::memcpy(base + ctx.r5.u32, kPlainEffect, sizeof(kPlainEffect));
+}
+
+// fnc-nx (2026-12-13, issue #13): sub_82499428(passes, part) makes the part's G-buffer effect from the file name of its
+// own effect (x.fxo -> x_gp.fxo). Without one it asks for "gp" and a stray byte, an invalid file name: the loader
+// reports a disc error and the fight never finishes loading. Such a part has no G-buffer effect to make.
+extern "C" void __imp__sub_82499428(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_82499428(PPCContext& __restrict ctx, uint8_t* base) {
+  uint32_t material = 0, effect = 0;
+  std::memcpy(&material, base + ctx.r4.u32 + 28, sizeof(material));
+  material = __builtin_bswap32(material);
+  if (material != 0)
+    std::memcpy(&effect, base + material + 12, sizeof(effect));
+  if (effect != 0) [[likely]]
+    __imp__sub_82499428(ctx, base);
+}
+
+// fnc-nx (2026-12-13, issue #13, DLC boxers stay locked): sub_82D3C0B8(store) goes over the items of the game's store
+// and calls sub_82D66E30(LicenseID) for those marked as owned, which unlocks the item's rows of dlc_license_map
+// (boxers, venues, gear). With DLC installed the pass was seen to run without a single item marked. The items of the
+// installed packages are added here, by the license mask each package has.
+extern "C" void __imp__sub_82D3C0B8(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_82D66E30(PPCContext& __restrict ctx, uint8_t* base);
+extern "C" void sub_82D3C0B8(PPCContext& __restrict ctx, uint8_t* base) {
+  const PPCContext entry = ctx;
+  __imp__sub_82D3C0B8(ctx, base);
+  for (const uint32_t license : sa2::dlc::InstalledLicenses()) {
+    PPCContext call = entry;
+    call.r3.u64 = license;
+    sub_82D66E30(call, base);
+  }
 }

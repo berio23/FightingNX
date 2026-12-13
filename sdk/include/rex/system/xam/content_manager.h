@@ -170,6 +170,9 @@ class ContentManager {
   X_RESULT ReadContentHeaderFile(const std::string_view file_name, uint64_t xuid, uint32_t title_id,
                                  XContentType content_type, XCONTENT_AGGREGATE_DATA& data) const;
 
+  // The license mask stored with an installed package (0 = none), without opening the package.
+  uint32_t GetContentLicense(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) const;
+
   std::filesystem::path ResolveGameUserContentPath();
   bool IsContentOpen(const XCONTENT_AGGREGATE_DATA& data) const;
   void CloseOpenedFilesFromContent(const std::string_view root_name);

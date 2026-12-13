@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <system_error>
 
@@ -75,6 +76,36 @@ void InstallPackages(rex::Runtime* runtime) {
       REXLOG_WARN("[dlc] could not install {}: {:08X}", name, result);
     }
   }
+}
+
+std::vector<uint32_t> InstalledLicenses() {
+  // "All Champion Mode Boxers": one package for the whole set and for each boxer on its own; the bits of its license
+  // mask say which were bought. The order is that of licenseBits in the game's store catalog (dimecfg.xml).
+  static constexpr char kChampionBoxers[] = "2D11497000E2F7039340F17074A4CDE6C7CF6CC745";
+  static constexpr uint32_t kChampionBoxerBits[] = {
+      0x10102570, 0x10102595, 0x10102600, 0x10102560, 0x10102545, 0x10102605, 0x10102580,
+      0x10102565, 0x10102585, 0x10102590, 0x10102555, 0x10102540, 0x10102506, 0x10102516};
+  std::vector<uint32_t> licenses;
+  auto* kernel = rex::system::kernel_state();
+  auto* content = kernel ? kernel->content_manager() : nullptr;
+  if (!content) {
+    return licenses;
+  }
+  for (const auto& item : content->ListContent(uint32_t(rex::system::xam::DummyDeviceId::HDD), 0,
+                                               rex::system::XContentType::kMarketplaceContent,
+                                               kernel->title_id())) {
+    if (item.file_name() != kChampionBoxers) {
+      continue;
+    }
+    const uint32_t mask = content->GetContentLicense(0, item);
+    for (size_t bit = 0; bit < std::size(kChampionBoxerBits); ++bit) {
+      if (mask & (1u << bit)) {
+        licenses.push_back(kChampionBoxerBits[bit]);
+      }
+    }
+    REXLOG_INFO("[dlc] {}: license mask {:08X}, {} boxer(s) unlocked", item.file_name(), mask, licenses.size());
+  }
+  return licenses;
 }
 
 }  // namespace sa2::dlc
