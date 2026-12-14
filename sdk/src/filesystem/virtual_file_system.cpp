@@ -247,7 +247,20 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
       const auto* host_path_entry = dynamic_cast<const HostPathEntry*>(parent_entry);
       if (host_path_entry) {
         const auto file_path = host_path_entry->host_path() / rex::to_path(entry->name());
-        if (!std::filesystem::exists(file_path)) {
+        // A busy Switch file can fail stat during a round break (#14). An
+        // inconclusive probe must neither throw nor invalidate a live entry.
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(file_path, ec);
+        if (ec) {
+          REXFS_WARN("OpenFile: status failed for '{}' ({}: {})", path, ec.value(), ec.message());
+          // A normal file open can still succeed. Leave the decision to the
+          // host handle, but never delete, truncate or create on a failed probe.
+          if ((entry->attributes() & kFileAttributeDirectory) ||
+              (creation_disposition != FileDisposition::kOpen &&
+               creation_disposition != FileDisposition::kOpenIf)) {
+            return X_STATUS_ACCESS_DENIED;
+          }
+        } else if (!exists) {
           entry->Delete();
           entry = nullptr;
         }

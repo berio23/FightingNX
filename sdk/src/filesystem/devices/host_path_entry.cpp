@@ -117,7 +117,8 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(const std::string_view
                                                           uint32_t attributes) {
   auto full_path = host_path_ / rex::to_path(name);
   if (attributes & kFileAttributeDirectory) {
-    if (!std::filesystem::create_directories(full_path)) {
+    std::error_code ec;
+    if (!std::filesystem::create_directories(full_path, ec)) {
       return nullptr;
     }
   } else {
@@ -143,7 +144,8 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
     return removed >= 1 && removed != static_cast<std::uintmax_t>(-1);
   } else {
     // Delete file.
-    return !std::filesystem::is_directory(full_path) && std::filesystem::remove(full_path, ec);
+    return !std::filesystem::is_directory(full_path, ec) && !ec &&
+           std::filesystem::remove(full_path, ec);
   }
 }
 
