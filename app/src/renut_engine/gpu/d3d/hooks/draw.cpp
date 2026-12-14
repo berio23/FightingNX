@@ -48,6 +48,8 @@ REXCVAR_DEFINE_BOOL(fnc_late_constants, false, "Banjo/Renut",
                     "as the GPU reads it (renut_engine/gpu/fnc_late_constants.h)");
 REXCVAR_DEFINE_BOOL(fnc_diag_late_constants, false, "Banjo/Diagnostics",
                     "fnc-nx crowd diagnosis: log LOAD_ALU_CONSTANT data the engine changed after its draw");
+REXCVAR_DEFINE_BOOL(fnc_render_palettes, true, "Banjo/Renut",
+                    "Read physical c40-c191 animation palettes when the render thread consumes the draw");
 #include "renut_engine/gpu/backend/video.h"
 
 using namespace renut::gpu;
@@ -794,6 +796,17 @@ BANJO_RENUT_HOOK_RAW(sub_82CDA978) {
 // (the camera and bone matrices): shards everywhere. After the engine's copy, the same data goes into the image too.
 static thread_local u32 g_fnc_owned_device = 0;
 
+// Each pending bit covers four float4 registers, most significant group first.
+static constexpr uint64_t FncConstantMask(u32 start, u32 count) {
+  if (!count || start >= 256)
+    return 0;
+  const u32 last = (start + std::min(count, 256u - start) - 1) / 4;
+  return (UINT64_MAX >> (start / 4)) & (UINT64_MAX << (63 - last));
+}
+static_assert(FncConstantMask(40, 152) == 0x003FFFFFFFFF0000ull);
+static_assert(FncConstantMask(0, 256) == UINT64_MAX);
+static_assert(FncConstantMask(255, 2) == 1);
+
 BANJO_RENUT_HOOK_RAW(sub_82CE5AC0) {
   g_fnc_owned_device = ctx.r3.u32;  // D3DDevice*
   __imp__sub_82CE5AC0(ctx, base);
@@ -814,13 +827,10 @@ static void FncMirrorOwnedConstants(bool pixel, u32 start, u32 data_va, u32 coun
   // snapshot deltas (sa2_renut_snapshot_deltas) take only the pending groups, so without the bits the copies above
   // never reached a draw (the crowd stayed collapsed).
   if (auto *pending = GuestPtr<be_u64>(device + (pixel ? 8u : 0u))) {
-    uint64_t bits = uint64_t(*pending);
-    for (u32 g = start / 4; g <= (start + count - 1) / 4 && g < 64; ++g)
-      bits |= uint64_t(1) << (63 - g);
-    *pending = bits;
+    *pending = uint64_t(*pending) | FncConstantMask(start, count);
   }
   static std::atomic<uint32_t> logged{0};
-  if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+  if (logged.load(std::memory_order_relaxed) < 4 && logged.fetch_add(1, std::memory_order_relaxed) < 4)
     RGPU_INFO("[fnc constants] GPU-owned {} constants c{}-c{} mirrored into the device image", pixel ? "pixel" : "vertex",
               start, start + count - 1);
 }
@@ -933,21 +943,32 @@ void FncCheckLateConstantsAtSwap() {
 }
 
 void FncApplyPendingConstantLoads() {
+  // An inactive or recorded draw may have bypassed QueueDraw.
+  g_fnc_draw_late.clear();
   if (g_fnc_pending_loads.empty())
     return;
-  const auto now = std::chrono::steady_clock::now();
+  static const bool learn = REXCVAR_GET(fnc_late_constants);
+  static const bool diagnose = REXCVAR_GET(fnc_diag_late_constants);
+  static const bool palettes = REXCVAR_GET(fnc_render_palettes);
   for (const FncPendingLoad &load : g_fnc_pending_loads) {
     g_fnc_owned_device = load.device;
     FncMirrorOwnedConstants(load.pixel, load.start, load.data, load.count);
-    static const bool active = REXCVAR_GET(fnc_diag_late_constants) || REXCVAR_GET(fnc_late_constants);
-    if (!active)
-      continue;
-    if (FncIsLate(FncLateKey(load.pixel, load.start, load.count)))
+    // Fight Now and rematch traces show this physical palette changes after
+    // submission. The queued draw runs after the async resource wait. Read
+    // it there without the diagnostic mode's hashes or frame-wide Swap wait.
+    // Keep the eager copy for recorded draws and non-persistent guest data.
+    const bool palette = palettes && !learn && !load.pixel && load.start == 40 && load.count == 152 &&
+                         load.data >= 0xA0000000u && load.data <= 0xC0000000u - 152 * 16;
+    if (!learn && !load.pixel && load.count && load.start < 192 && uint64_t(load.start) + load.count > 40)
+      g_fnc_draw_late.clear();  // A later update supersedes the palette.
+    if (palette || (learn && FncIsLate(FncLateKey(load.pixel, load.start, load.count))))
       g_fnc_draw_late.push_back({load.data, load.start, load.count, load.pixel});
+    if (!diagnose && !learn)
+      continue;
     std::lock_guard lock(g_fnc_load_checks_mutex);
     if (g_fnc_load_checks.size() < 8192)
       g_fnc_load_checks.push_back({load.start, load.data, load.count, load.pixel,
-                                   FncHashGuest(load.data, load.count * 16), now});
+                                   FncHashGuest(load.data, load.count * 16), std::chrono::steady_clock::now()});
   }
   g_fnc_pending_loads.clear();
 }
@@ -959,18 +980,14 @@ void TakeForDraw(std::vector<LateLoad> &out, uint64_t &swaps) {
   if (g_fnc_draw_late.empty())
     return;
   static const bool on = REXCVAR_GET(fnc_late_constants);
-  if (!on) {
-    g_fnc_draw_late.clear();
-    return;
-  }
   out.swap(g_fnc_draw_late);
-  swaps = g_fnc_swaps.load(std::memory_order_acquire);
+  swaps = on ? g_fnc_swaps.load(std::memory_order_acquire) : UINT64_MAX;
 }
 
 void Apply(const std::vector<LateLoad> &loads, uint64_t swaps, u8 *device, uint64_t *vs_dirty, uint64_t *ps_dirty) {
   if (loads.empty() || !device)
     return;
-  if (g_fnc_swaps.load(std::memory_order_acquire) <= swaps) {
+  if (swaps != UINT64_MAX && g_fnc_swaps.load(std::memory_order_acquire) <= swaps) {
     // Bounded: a Swap that waits for this thread (a full queue) must not deadlock; the draw then takes the data as is.
     std::unique_lock lock(g_fnc_swap_mutex);
     if (!g_fnc_swap_cv.wait_for(lock, std::chrono::milliseconds(50),
@@ -989,10 +1006,8 @@ void Apply(const std::vector<LateLoad> &loads, uint64_t swaps, u8 *device, uint6
       continue;
     std::memcpy(device + 0x480 + (l.pixel ? 0x1300u : 0x300u) + l.start * 16, src, size_t(count) * 16);
     uint64_t *dirty = l.pixel ? ps_dirty : vs_dirty;
-    if (dirty) {
-      for (u32 g = l.start / 4; g <= (l.start + count - 1) / 4 && g < 64; ++g)
-        *dirty |= uint64_t(1) << (63 - g);
-    }
+    if (dirty)
+      *dirty |= FncConstantMask(l.start, count);
   }
 }
 

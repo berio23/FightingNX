@@ -109,6 +109,7 @@ struct Stats {
   Clock::time_point since{};
   Clock::time_point released{};  // the last Swap's release
   uint64_t frames = 0, late = 0;
+  uint64_t recovered_ns = 0, recovered_frames = 0;
   uint64_t held = 0;  // sa2-nx (2026-10-28, sa2_renut_queue_drain): releases a refresh later
   double work_ms = 0.0, work_max_ms = 0.0, sleep_ms = 0.0;
 };
@@ -136,6 +137,9 @@ void NoteRelease(Clock::time_point arrived, Clock::time_point released, bool lat
                 Ms(released - s.since) / 1000.0, s.frames, s.work_ms / double(s.frames), s.work_max_ms,
                 s.sleep_ms / double(s.frames), s.late,
                 s.held ? fmt::format("; {} released a refresh later (sa2_renut_queue_drain)", s.held) : std::string());
+  if (s.recovered_frames)
+    REXLOG_INFO("[renut] avoided {:.2f} ms of extra display waits over {} frames",
+                double(s.recovered_ns) / 1e6, s.recovered_frames);
   // The game thread's other measure: what its draws keep of the device (backend/queued.cpp).
   if (const std::string deltas = ::renut::gpu::SnapshotDeltaReport(); !deltas.empty())
     REXLOG_INFO("[renut] {}", deltas);
@@ -220,6 +224,19 @@ void PaceSwap(uint32_t device_va) {
     const uint64_t period_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(period).count());
     bool anchored = false;
     uint64_t release = ::banjo::display_sync::NextRelease(now_ns, g_display_previous_ns, period_ns, &anchored);
+#if RENUT_GAME_FNC
+    // At 60 Hz a late swap can round forward to the next grid point. A
+    // subsequent frame that already took a full period then waits up to
+    // another half refresh. Release it now and resync on a shorter frame.
+    // Preserve deliberate queue drains and the game's 30 Hz cutscenes.
+    if (anchored && !hold && refreshes == 1 && g_display_previous_ns &&
+        now_ns >= g_display_previous_ns + period_ns && release > now_ns + 500000) {
+      g_stats.recovered_ns += release - now_ns;
+      ++g_stats.recovered_frames;
+      release = now_ns;
+      anchored = false;
+    }
+#endif
     if (release && hold) {
       // One refresh later: on the display's grid when the release was anchored to it, after 'now' when it was a late
       // frame's (at once).
