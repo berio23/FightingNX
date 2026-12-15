@@ -108,4 +108,33 @@ std::vector<uint32_t> InstalledLicenses() {
   return licenses;
 }
 
+bool IsLicensedBoxer(uint32_t boxer_id) {
+  if (boxer_id < 802 || boxer_id > 806) {
+    return false;
+  }
+  static const bool legends_licensed = []() -> bool {
+    auto* kernel = rex::system::kernel_state();
+    auto* content = kernel ? kernel->content_manager() : nullptr;
+    if (!content) {
+      return false;
+    }
+    static constexpr char kLegendsPack[] = "E40F674A98DA244CD018C51ACA9815966328CED345";
+    for (const auto& item : content->ListContent(uint32_t(rex::system::xam::DummyDeviceId::HDD), 0,
+                                                 rex::system::XContentType::kMarketplaceContent,
+                                                 kernel->title_id())) {
+      if (item.file_name() != kLegendsPack) {
+        continue;
+      }
+      const uint32_t mask = content->GetContentLicense(0, item);
+      if (mask != 0) {
+        REXLOG_INFO("[dlc] {}: license mask {:08X}, Heavyweight Legends boxers (802-806) unlocked",
+                    item.file_name(), mask);
+        return true;
+      }
+    }
+    return false;
+  }();
+  return legends_licensed;
+}
+
 }  // namespace sa2::dlc

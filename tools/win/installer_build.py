@@ -468,6 +468,59 @@ def script(name, *args, env):
     run(sys.executable, ROOT / "tools" / name, *args, env=env)
 
 
+def _hooked_set_hash():
+    """SHA-256 of the guest addresses currently hooked in app/ and sdk/."""
+    import importlib.util
+    import re
+
+    spec = importlib.util.spec_from_file_location("direct_calls", ROOT / "tools" / "direct_calls.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.ROOT = str(ROOT)
+    mod.APP = str(ROOT / "app")
+    mod.GEN = str(ROOT / "app" / "generated" / "default")
+    mod.SDK = str(ROOT / "sdk")
+    mod.SOURCES = [
+        str(ROOT / "app" / "src"), str(ROOT / "sdk" / "src"), str(ROOT / "sdk" / "include"),
+        str(ROOT / "app" / "overrides.toml"), str(ROOT / "app" / "overrides_data_dll.toml"),
+        str(ROOT / "app" / "perf_overrides.toml"), str(ROOT / "app" / "fnc_manifest.toml"),
+        str(ROOT / "app" / "CMakeLists.txt"),
+    ]
+    mod.EXTRA_LIST = str(ROOT / "out" / "extra_hooks.txt")
+    # direct_calls.hooked() also inspects APP/generated/hot, so keep module globals aligned.
+    _ = re
+    names = sorted(mod.hooked())
+    return hashlib.sha256("\n".join(names).encode("ascii")).hexdigest()
+
+
+def sync_direct_calls(env, *, ran_codegen=False):
+    """Revert direct __imp__sub_X calls in generated code whenever new hooks are added."""
+    import re
+
+    flavor_path = ROOT / "app" / "codegen_flavor.toml"
+    if not flavor_path.is_file():
+        return
+    flavor_text = flavor_path.read_text(encoding="utf-8", errors="replace")
+    if not re.search(r"^\s*[a-z_]+\s*=\s*true\b", flavor_text, re.M):
+        return
+    OUT.mkdir(parents=True, exist_ok=True)
+    hooks_stamp = OUT / "direct_calls.ok"
+    current_hash = _hooked_set_hash()
+    if ran_codegen:
+        hooks_stamp.write_text(current_hash, encoding="ascii")
+        return
+    previous_hash = hooks_stamp.read_text(encoding="ascii").strip() if hooks_stamp.is_file() else ""
+    if previous_hash == current_hash:
+        return
+    dc_env = dict(env)
+    dc_env["REXSDK_DIR"] = str(ROOT / "sdk")
+    for tree in ("default", "data_dll"):
+        gen_dir = ROOT / "app" / "generated" / tree
+        if gen_dir.is_dir():
+            script("direct_calls.py", "--redo", "--gen", gen_dir, env=dc_env)
+    hooks_stamp.write_text(current_hash, encoding="ascii")
+
+
 def prepare(game, env, *, updating=False):
     stage("Preparing build dependencies")
     if not (ROOT / "sdk/thirdparty/glslang/CMakeLists.txt").is_file():
@@ -499,6 +552,7 @@ def prepare(game, env, *, updating=False):
     xex_changed = previous_hash != xex_hash if previous_hash else (
         not stamp.is_file() or xex.stat().st_mtime > stamp.stat().st_mtime
     )
+    ran_codegen = False
     if (not generated.is_file() or not stamp.is_file()
             or xex_changed
             or any(path.stat().st_mtime > stamp.stat().st_mtime for path in inputs)):
@@ -511,11 +565,13 @@ def prepare(game, env, *, updating=False):
         run("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             ROOT / "tools/codegen.ps1", "-Rexglue", generator, "-Flavor", "optimised", env=env)
         stamp.write_text(xex_hash, encoding="ascii")
+        ran_codegen = True
     elif not previous_hash:
         # Preserve the old stamp's mtime so migration does not hide a changed build input.
         original_time = stamp.stat()
         stamp.write_text(xex_hash, encoding="ascii")
         os.utime(stamp, ns=(original_time.st_atime_ns, original_time.st_mtime_ns))
+    sync_direct_calls(env, ran_codegen=ran_codegen)
     SHADERS.mkdir(parents=True, exist_ok=True)
     if TOOLS:
         return  # the PC project only builds XenosRecomp, which the pack has

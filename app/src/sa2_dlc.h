@@ -18,4 +18,7 @@ void InstallPackages(rex::Runtime* runtime);
 // The items of the game's store (LicenseID of its dlc_license_map table) that the installed packages are licensed for.
 std::vector<uint32_t> InstalledLicenses();
 
+// True if an installed, licensed DLC package unlocks this boxer outside dlc_license_map (Heavyweight Legends 802..806).
+bool IsLicensedBoxer(uint32_t boxer_id);
+
 }  // namespace sa2::dlc

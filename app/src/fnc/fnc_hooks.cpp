@@ -303,7 +303,13 @@ extern "C" void __imp__sub_82D9B338(PPCContext& __restrict ctx, uint8_t* base);
 extern "C" void sub_82D9B338(PPCContext& __restrict ctx, uint8_t* base) {
   const uint32_t id = ctx.r3.u32;
   __imp__sub_82D9B338(ctx, base);
-  if (!REXCVAR_GET(fnc_unlock_all) || ctx.r3.u32 != 0)
+  if (ctx.r3.u32 != 0)
+    return;
+  if (sa2::dlc::IsLicensedBoxer(id)) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  if (!REXCVAR_GET(fnc_unlock_all))
     return;
   static std::atomic<uint32_t> n{0};
   const uint32_t k = n.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -339,6 +345,8 @@ extern "C" void sub_826BC6A8(PPCContext& __restrict ctx, uint8_t* base) {
 // reports a disc error and the fight never finishes loading. Such a part has no G-buffer effect to make.
 extern "C" void __imp__sub_82499428(PPCContext& __restrict ctx, uint8_t* base);
 extern "C" void sub_82499428(PPCContext& __restrict ctx, uint8_t* base) {
+  if (ctx.r4.u32 == 0)
+    return;
   uint32_t material = 0, effect = 0;
   std::memcpy(&material, base + ctx.r4.u32 + 28, sizeof(material));
   material = __builtin_bswap32(material);

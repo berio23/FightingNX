@@ -132,6 +132,9 @@ else()
     add_executable(sa2 ${SA2_SOURCES})
 endif()
 
+set_source_files_properties(src/cpu/sa2_enhancements.cpp PROPERTIES
+    COMPILE_DEFINITIONS "SA2_BUILD_FLAVOR=\"${SA2_BUILD_FLAVOR}\"")
+
 # fnc-nx (2026-12-11): the studio intro (src/fnc/fnc_intro.cpp). The Switch build embeds it with .incbin (rebuilt when
 # it changes); the PC dev bench reads it from the source tree.
 set(FNC_INTRO_FILE "${CMAKE_CURRENT_SOURCE_DIR}/intro/intro.fnxi")

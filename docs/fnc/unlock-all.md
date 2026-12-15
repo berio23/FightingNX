@@ -42,9 +42,11 @@ installed packages (`sa2::dlc::InstalledLicenses`). The item IDs and their `lice
 the disc (`dimecfg.xml`).
 
 - "All Champion Mode Boxers": bits 0..13 of the license mask are the 14 boxers (item 10102570 = boxer 2570).
-- "Fight Night Legends Pack" (item 0CCF0901): no rows in the disc's table, and nothing in the disc's executable
-  (version 3, no title update) reads `GameModeID`. Its boxers and Bare Knuckles stay locked; Bare Knuckles most likely
-  needs the title update's code.
+- "Fight Night Legends Pack" (`E40F674A98DA244CD018C51ACA9815966328CED345`, item 0CCF0901): no rows in the disc's
+  `dlc_license_map` table, and nothing in the disc's executable (version 3, no title update) reads `GameModeID`. Its
+  5 Heavyweight Legends (boxers `802..806`: Jack Johnson, Marciano, Dempsey, Joe Louis, Floyd Patterson) unlock
+  automatically via `sa2::dlc::IsLicensedBoxer` when the package is installed with a non-zero license mask; Bare
+  Knuckles Mode still requires Title Update #2 (`default.xexp`).
 
 Tested on the PC with an empty stand-in package and the seed save: mask 00003FFF unlocks all 14, 00000018 only 2545 and
 2560, no package nothing.
