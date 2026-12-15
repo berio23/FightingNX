@@ -229,9 +229,9 @@ its Credits page, and the installer puts a `CREDITS.txt` next to it on the SD ca
 
 Sharing FightingNX, a video or a build of it? Please credit berio23 and link this page:
 <https://github.com/berio23/FightingNX>. Forks and rebuilds are welcome under the GPL-3.0, which requires them to keep
-the copyright and licence notices and to mark their changes; please keep these credits too.
+the licence notices and to mark their changes; please keep these credits too.
 
-FightingNX, Copyright © 2026 berio23. Free software under the GNU GPL-3.0 (see [`LICENSE`](LICENSE)).
+FightingNX is free software under the GNU GPL-3.0 (see [`LICENSE`](LICENSE)).
 
 Built on:
 
